@@ -8,15 +8,7 @@ from .config import get_config
 from .cvlines import render_cv_lines
 from .eligibility_gates import evaluate_pre_tailoring_gates
 from .format_checks import check_formatting
-try:
-    from .llm import LLMError, Untrusted, call_llm, load_prompt
-except ImportError:
-    class LLMError(RuntimeError):
-        pass
-
-    Untrusted = None  # type: ignore[assignment]
-    call_llm = None  # type: ignore[assignment]
-    load_prompt = None  # type: ignore[assignment]
+from .llm import LLMError, Untrusted, call_llm, load_prompt
 from .models import CVData, EvidenceRating, Gap, JDData, KeywordResult, Report, SubScores
 from .parse_cv import ParsedCV
 from .textnorm import (
@@ -541,9 +533,43 @@ def _evidence_lens(
                     credits.append(0.25 if policy == "full_credit" else 0.1)
                 else:
                     credits.append(0.0)
-            ev_lens = round(100.0 * sum(credits) / len(credits), 1)
+            kw_ev = 100.0 * sum(credits) / len(credits)
         else:
-            ev_lens = 100.0
+            kw_ev = 100.0
+
+        bullets = [
+            re.sub(r"^[\s\-•*–—]+", "", b).strip()
+            for grp in (*(cv.experience or []), *(cv.projects or []))
+            for b in (grp.bullets or [])
+            if b and b.strip()
+        ]
+        bullets = [b for b in bullets if b]
+        if bullets:
+            from .xyz import ACTION_VERBS, FLAT_DUTY_RE, extract_metric
+
+            strong_verb_re = re.compile(
+                r"^(?:" + "|".join([*ACTION_VERBS, "shipped", "owned", "resolved"]) + r")\b",
+                re.IGNORECASE,
+            )
+            extra_metric_re = re.compile(
+                r"(?:\b\d+(?:\.\d+)?\s*(?:%|ms|s\b|x\b)|[\$€£]\s*\d+(?:[,.]\d+)?\s*[kKmMbB]?\b|\b\d+(?:[,.]\d+)?\s*[kKmMbB+]?\s*(?:users?|requests?|req/s|rps|qps|tps|events?|clients?|customers?|clusters?|services?|microservices?)\b)",
+                re.IGNORECASE,
+            )
+            n_bullets = len(bullets)
+            metric_hits = sum(
+                1 for b in bullets if extract_metric(b) is not None or extra_metric_re.search(b) is not None
+            )
+            passive_hits = sum(1 for b in bullets if FLAT_DUTY_RE.match(b) is not None)
+            strong_hits = sum(
+                1 for b in bullets if FLAT_DUTY_RE.match(b) is None and strong_verb_re.match(b) is not None
+            )
+            metric_ratio = metric_hits / n_bullets
+            strong_verb_ratio = strong_hits / n_bullets
+            passive_ratio = passive_hits / n_bullets
+            xyz_score = max(0.0, min(100.0, 35.0 + 40.0 * metric_ratio + 25.0 * strong_verb_ratio - 20.0 * passive_ratio))
+            ev_lens = round(0.65 * kw_ev + 0.35 * xyz_score, 1)
+        else:
+            ev_lens = round(kw_ev, 1)
     return evidence_list, llm_score, warn, ev_lens
 
 
