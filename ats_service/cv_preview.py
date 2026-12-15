@@ -83,6 +83,11 @@ _BULLET_RE = re.compile(r"^(\s*(?:[-*•●▪◦‣–—]|\d+[.)])\s+)(.+)$")
 
 _WEAK_VERB_RE = re.compile(
     r"^(?:"
+    r"contributing\s+to|"
+    r"working\s+(?:on|with)|"
+    r"assisting\s+(?:with|in)|"
+    r"helping\s+(?:with|to)|"
+    r"supporting|"
     r"responsible\s+for|"
     r"participated\s+in|"
     r"assisted\s+(?:with|in)|"
@@ -97,14 +102,32 @@ _WEAK_VERB_RE = re.compile(
     re.I,
 )
 
+_DATE_RANGE_RE = re.compile(
+    r"(?:\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{4}|"
+    r"\b\d{4}\s*[-–—]\s*(?:\d{4}|Present)\b)",
+    re.I,
+)
+
+_ACTION_VERB_START_RE = re.compile(
+    r"^\s*(?:"
+    r"Built|Developed|Designed|Engineered|Applied|Contributing|Worked|Working|"
+    r"Responsible|Helped|Helping|Assisted|Assisting|Extended|Created|Implemented|"
+    r"Led|Managed|Supported|Supporting|Collaborated|Maintained|Improved|Reduced|"
+    r"Automated|Deployed|Integrated|Architected|Trained|Evaluated|Optimized|"
+    r"Migrated|Refactored|Analyzed|Tasked|Participated"
+    r")\b"
+)
+
 _METRIC_RE = re.compile(
     r"(?:"
     r"\d+(?:\.\d+)?\s*%|"
     r"[$€£]\s*\d|"
     r"\b\d+(?:\.\d+)?[xXkKmMbB]\b|"
-    r"\b\d{2,}\+?\b|"
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|min|mins|hr|hrs|hours|days|weeks|months|years|"
-    r"users|clients|customers|engineers|teams|services|endpoints|pipelines|models|repos|requests|rps|qps)\b"
+    r"users|clients|customers|engineers|teams|services|endpoints|pipelines|models|repos|requests|rps|qps)\b|"
+    r"\bR(?:²|\^2)(?!\w)|"
+    r"\b(?:F1|precision|recall)\b|"
+    r"\b(?!(?:19|20)\d{2}(?!\+|\d)\b)\d+(?:\.\d+)?\+?\b"
     r")",
     re.I,
 )
@@ -134,6 +157,43 @@ _MISSING_HEADINGS_ISSUE_RE = re.compile(
 def _norm_heading(text: str) -> str:
     cleaned = _NON_ALNUM_RE.sub(" ", text.lower())
     return _WS_RE.sub(" ", cleaned).strip()
+
+
+def _is_bold_line(word_spans: list[tuple[int, int, dict[str, Any]]] | None) -> bool:
+    if not word_spans:
+        return False
+    bold_count = sum(1 for _, _, w in word_spans if w.get("b"))
+    return (bold_count / len(word_spans)) >= 0.5
+
+
+def _is_role_or_project_header(
+    line: str,
+    word_spans: list[tuple[int, int, dict[str, Any]]] | None = None,
+) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _is_bold_line(word_spans):
+        return True
+    if _DATE_RANGE_RE.search(stripped):
+        return True
+    if (
+        len(stripped) < 35
+        and not _ACTION_VERB_START_RE.match(stripped)
+        and not _BULLET_RE.match(line)
+    ):
+        return True
+    return False
+
+
+def _bullet_body_span(line: str, bullet_match: re.Match[str] | None) -> tuple[int, int, str]:
+    if bullet_match is not None:
+        body_start = bullet_match.start(2)
+        body_end = len(line.rstrip())
+        return body_start, body_end, line[body_start:body_end]
+    body_start = len(line) - len(line.lstrip())
+    body_end = len(line.rstrip())
+    return body_start, body_end, line[body_start:body_end]
 
 
 def _detect_heading_section(line: str) -> str | None:
@@ -349,6 +409,7 @@ def _annotate_pages_layout(
         for vl in vlines:
             global_line_no += 1
             line_text = vl["text"]
+            word_spans = vl["word_spans"]
             bullet_match = _BULLET_RE.match(line_text)
             detected_sec = _detect_heading_section(line_text)
             if detected_sec is not None:
@@ -356,6 +417,13 @@ def _annotate_pages_layout(
                 kind = "heading"
             elif bullet_match is not None:
                 kind = "bullet"
+            elif current_section in ("experience", "projects"):
+                if _is_role_or_project_header(line_text, word_spans):
+                    kind = "header"
+                elif _ACTION_VERB_START_RE.match(line_text):
+                    kind = "bullet"
+                else:
+                    kind = "text"
             else:
                 kind = "text"
 
@@ -380,10 +448,9 @@ def _annotate_pages_layout(
             word_spans = vl["word_spans"]
             line_spans: list[dict[str, Any]] = []
 
-            if vl["kind"] == "bullet" and vl["bullet_match"] is not None:
-                bm = vl["bullet_match"]
-                body_start = bm.start(2)
-                weak_match = _WEAK_VERB_RE.match(bm.group(2))
+            if vl["kind"] == "bullet":
+                body_start, _body_end, body_text = _bullet_body_span(line_text, vl["bullet_match"])
+                weak_match = _WEAK_VERB_RE.match(body_text)
                 if weak_match is not None:
                     w_start = body_start + weak_match.start()
                     w_end = body_start + weak_match.end()
@@ -403,7 +470,7 @@ def _annotate_pages_layout(
                                 "bottom": box[3],
                                 "severity": "edit",
                                 "category": "weak_verb",
-                                "title": "Upgrade passive verb",
+                                "title": "Upgrade passive opening",
                                 "suggestion": (
                                     "Replace with a direct ownership verb (Built, Led, Designed, Reduced) "
                                     "and state the measurable result."
@@ -444,14 +511,10 @@ def _annotate_pages_layout(
         i = 0
         while i < len(vlines):
             vl = vlines[i]
-            if (
-                vl["kind"] == "bullet"
-                and vl["bullet_match"] is not None
-                and vl["section"] in ("experience", "projects")
-            ):
-                bm = vl["bullet_match"]
+            if vl["kind"] == "bullet" and vl["section"] in ("experience", "projects"):
+                _b_start, _b_end, first_body = _bullet_body_span(vl["text"], vl["bullet_match"])
                 group = [vl]
-                bullet_body_parts = [bm.group(2).strip()]
+                bullet_body_parts = [first_body.strip()]
                 bullet_x0 = vl["x0"]
                 bullet_size = vl["size"]
 
@@ -474,7 +537,7 @@ def _annotate_pages_layout(
                     j += 1
 
                 full_body = " ".join(bullet_body_parts)
-                if len(full_body) >= 30 and not _METRIC_RE.search(full_body):
+                if len(full_body) >= 35 and not _METRIC_RE.search(full_body):
                     overlay_counter += 1
                     overlays.append(
                         {
@@ -488,7 +551,7 @@ def _annotate_pages_layout(
                             "bottom": round(max(g["bottom"] for g in group), 1),
                             "severity": "edit",
                             "category": "unquantified_bullet",
-                            "title": "Add measurable impact",
+                            "title": "Add measurable impact (Google XYZ)",
                             "suggestion": (
                                 "Add a concrete metric (%, $, latency, users, or scale) "
                                 "using Google XYZ format."
@@ -612,12 +675,21 @@ def build_cv_preview(
         bullet_match = _BULLET_RE.match(line)
         detected_section = _detect_heading_section(line)
 
+        is_role_header = False
         if detected_section is not None:
             current_section = detected_section
             kind = "heading"
             section_heading_lines.setdefault(detected_section, idx)
         elif bullet_match is not None:
             kind = "bullet"
+        elif current_section in ("experience", "projects"):
+            if _is_role_or_project_header(line):
+                kind = "text"
+                is_role_header = True
+            elif _ACTION_VERB_START_RE.match(line):
+                kind = "bullet"
+            else:
+                kind = "text"
         else:
             kind = "text"
 
@@ -625,9 +697,8 @@ def build_cv_preview(
         highlights: list[dict[str, Any]] = []
 
         # 1. Weak/passive opening verbs on bullets (highest priority edit)
-        if kind == "bullet" and bullet_match is not None:
-            body_start = bullet_match.start(2)
-            body_text = bullet_match.group(2)
+        if kind == "bullet":
+            body_start, _body_end, body_text = _bullet_body_span(line, bullet_match)
             weak_match = _WEAK_VERB_RE.match(body_text)
             if weak_match is not None:
                 w_start = body_start + weak_match.start()
@@ -638,7 +709,7 @@ def build_cv_preview(
                         "end": w_end,
                         "severity": "edit",
                         "category": "weak_verb",
-                        "title": "Upgrade passive verb",
+                        "title": "Upgrade passive opening",
                         "suggestion": (
                             "Replace with a direct ownership verb (Built, Led, Designed, Reduced) "
                             "and state the measurable result."
@@ -667,37 +738,6 @@ def build_cv_preview(
                         )
                         matched_count += 1
 
-        # 3. Unquantified experience/project bullets
-        if (
-            kind == "bullet"
-            and bullet_match is not None
-            and current_section in ("experience", "projects")
-        ):
-            body_start = bullet_match.start(2)
-            body_end = len(line.rstrip())
-            body_text = line[body_start:body_end]
-            if len(body_text) >= 30 and not _METRIC_RE.search(body_text):
-                span = (
-                    (body_start, body_end)
-                    if not highlights
-                    else _largest_uncovered_span(body_start, body_end, line, highlights)
-                )
-                if span is not None and (span[1] - span[0]) >= 6:
-                    highlights.append(
-                        {
-                            "start": span[0],
-                            "end": span[1],
-                            "severity": "edit",
-                            "category": "unquantified_bullet",
-                            "title": "Add measurable impact",
-                            "suggestion": (
-                                "Add a concrete metric (%, $, latency, users, or scale) "
-                                "using Google XYZ format."
-                            ),
-                        }
-                    )
-                    inline_edit_count += 1
-
         highlights.sort(key=lambda h: h["start"])
         lines_out.append(
             {
@@ -706,8 +746,81 @@ def build_cv_preview(
                 "section": current_section,
                 "kind": kind,
                 "highlights": highlights,
+                "_bullet_match": bullet_match,
+                "_is_role_header": is_role_header,
             }
         )
+
+    # 3. Unquantified experience/project bullet blocks (including wrapped continuations)
+    i = 0
+    while i < len(lines_out):
+        entry = lines_out[i]
+        if entry["kind"] == "bullet" and entry["section"] in ("experience", "projects"):
+            body_start, body_end, first_body = _bullet_body_span(
+                entry["text"], entry.get("_bullet_match")
+            )
+            block = [entry]
+            body_parts = [first_body.strip()]
+            j = i + 1
+            while j < len(lines_out):
+                nxt = lines_out[j]
+                if (
+                    nxt["kind"] != "text"
+                    or nxt["section"] != entry["section"]
+                    or nxt.get("_is_role_header")
+                ):
+                    break
+                block.append(nxt)
+                body_parts.append(nxt["text"].strip())
+                j += 1
+
+            full_body = " ".join(body_parts)
+            if len(full_body) >= 35 and not _METRIC_RE.search(full_body):
+                target_entry = entry
+                target_span = (
+                    (body_start, body_end)
+                    if not entry["highlights"]
+                    else _largest_uncovered_span(
+                        body_start, body_end, entry["text"], entry["highlights"]
+                    )
+                )
+                if target_span is None or (target_span[1] - target_span[0]) < 6:
+                    for cont in block[1:]:
+                        c_start, c_end, _ = _bullet_body_span(cont["text"], None)
+                        c_span = (
+                            (c_start, c_end)
+                            if not cont["highlights"]
+                            else _largest_uncovered_span(
+                                c_start, c_end, cont["text"], cont["highlights"]
+                            )
+                        )
+                        if c_span is not None and (c_span[1] - c_span[0]) >= 6:
+                            target_entry = cont
+                            target_span = c_span
+                            break
+                if target_span is not None and (target_span[1] - target_span[0]) >= 6:
+                    target_entry["highlights"].append(
+                        {
+                            "start": target_span[0],
+                            "end": target_span[1],
+                            "severity": "edit",
+                            "category": "unquantified_bullet",
+                            "title": "Add measurable impact (Google XYZ)",
+                            "suggestion": (
+                                "Add a concrete metric (%, $, latency, users, or scale) "
+                                "using Google XYZ format."
+                            ),
+                        }
+                    )
+                    target_entry["highlights"].sort(key=lambda h: h["start"])
+                    inline_edit_count += 1
+            i = j
+        else:
+            i += 1
+
+    for entry in lines_out:
+        entry.pop("_bullet_match", None)
+        entry.pop("_is_role_header", None)
 
     # -----------------------------------------------------------------------
     # Insertion hints
@@ -810,6 +923,25 @@ def build_cv_preview(
     if pages_layout:
         annotated_pages = _annotate_pages_layout(pages_layout, skill_patterns, insertion_hints)
 
+    if annotated_pages:
+        pdf_edit_count = sum(
+            1
+            for page in annotated_pages
+            for ov in page.get("overlays") or []
+            if ov.get("severity") in ("edit", "warn")
+        )
+        pdf_matched_count = sum(
+            1
+            for page in annotated_pages
+            for ov in page.get("overlays") or []
+            if ov.get("severity") == "good"
+        )
+        edit_count = pdf_edit_count + len(insertion_hints)
+        final_matched_count = pdf_matched_count
+    else:
+        edit_count = inline_edit_count + len(insertion_hints)
+        final_matched_count = matched_count
+
     return {
         "lines": lines_out,
         "insertion_hints": insertion_hints,
@@ -817,7 +949,7 @@ def build_cv_preview(
         "summary": {
             "total_lines": total_lines,
             "truncated": truncated,
-            "edit_count": inline_edit_count + len(insertion_hints),
-            "matched_count": matched_count,
+            "edit_count": edit_count,
+            "matched_count": final_matched_count,
         },
     }

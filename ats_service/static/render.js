@@ -36,6 +36,15 @@ function svgEl(tag, attrs = {}, text = null) {
   return node;
 }
 
+function setSvgHidden(el, shouldHide) {
+  if (!el) return;
+  if (shouldHide) {
+    el.setAttribute("hidden", "");
+  } else {
+    el.removeAttribute("hidden");
+  }
+}
+
 function scoreTone(score) {
   const n = Number(score) || 0;
   if (n >= 75) return "high";
@@ -509,7 +518,10 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
         )
       );
 
-      const handlePinActivate = () => triggerActivate(item.id);
+      const handlePinActivate = () => {
+        if (pinGroup.hasAttribute("hidden")) return;
+        triggerActivate(item.id);
+      };
       pinGroup.addEventListener("click", handlePinActivate);
       pinGroup.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -554,16 +566,15 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
           y2: y,
         })
       );
-      insGroup.appendChild(
-        svgEl("rect", {
-          class: "ats-svg-insert-pill",
-          x: width - 122,
-          y: y - 8,
-          width: 94,
-          height: 16,
-          rx: 8,
-        })
-      );
+      const insPill = svgEl("rect", {
+        class: "ats-svg-insert-pill",
+        x: width - 122,
+        y: y - 8,
+        width: 94,
+        height: 16,
+        rx: 8,
+      });
+      insGroup.appendChild(insPill);
       insGroup.appendChild(
         svgEl(
           "text",
@@ -577,7 +588,10 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
         )
       );
 
-      const handleInsActivate = () => triggerActivate(hintId);
+      const handleInsActivate = () => {
+        if (insGroup.hasAttribute("hidden")) return;
+        triggerActivate(hintId);
+      };
       insGroup.addEventListener("click", handleInsActivate);
       insGroup.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -588,6 +602,7 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
 
       svg.appendChild(insGroup);
       registerTarget(hintId, insGroup);
+      registerTarget(hintId, insPill);
       insertGroups.push(insGroup);
     });
 
@@ -613,25 +628,21 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
 
     const hideEdits = mode === "good";
     for (const pin of pinGroups) {
-      pin.classList.toggle("is-hidden", hideEdits);
+      setSvgHidden(pin, hideEdits);
       if (hideEdits) {
-        pin.setAttribute("display", "none");
         pin.setAttribute("aria-hidden", "true");
         pin.setAttribute("tabindex", "-1");
       } else {
-        pin.removeAttribute("display");
         pin.removeAttribute("aria-hidden");
         pin.setAttribute("tabindex", "0");
       }
     }
     for (const ins of insertGroups) {
-      ins.classList.toggle("is-hidden", hideEdits);
+      setSvgHidden(ins, hideEdits);
       if (hideEdits) {
-        ins.setAttribute("display", "none");
         ins.setAttribute("aria-hidden", "true");
         ins.setAttribute("tabindex", "-1");
       } else {
-        ins.removeAttribute("display");
         ins.removeAttribute("aria-hidden");
         ins.setAttribute("tabindex", "0");
       }
@@ -682,6 +693,7 @@ function createCvPreviewCard(preview, modeLabel = "full") {
         id: hint.id ? String(hint.id) : `ins-${idx}`,
         pageNo: hint.page_no,
         y,
+        x0: Number(hint.x0) || 0,
         lineNo: hint.target_line_no ?? hint.line_no,
         section: hint.target_section || hint.section || "",
         title: hint.title || "Suggested insertion",
@@ -725,6 +737,7 @@ function createCvPreviewCard(preview, modeLabel = "full") {
         pageEntries.push({
           kind: "overlay",
           sortY: Number(ov.top) || 0,
+          sortX: Number(ov.x0) || 0,
           order: ovIdx,
           item: {
             id,
@@ -746,12 +759,17 @@ function createCvPreviewCard(preview, modeLabel = "full") {
         pageEntries.push({
           kind: "hint",
           sortY: hint.y,
+          sortX: hint.x0,
           order: pageOverlays.length + hIdx,
           hint,
         });
       });
 
-      pageEntries.sort((a, b) => (a.sortY !== b.sortY ? a.sortY - b.sortY : a.order - b.order));
+      pageEntries.sort((a, b) => {
+        if (a.sortY !== b.sortY) return a.sortY - b.sortY;
+        if (a.sortX !== b.sortX) return a.sortX - b.sortX;
+        return a.order - b.order;
+      });
 
       for (const entry of pageEntries) {
         const pinNum = nextPinNum;
@@ -1030,48 +1048,63 @@ function createCvPreviewCard(preview, modeLabel = "full") {
 
   let pdfView = null;
   let activeElements = [];
-  const activateItem = (itemId, { scrollPaper = false, scrollRail = false } = {}) => {
+  const activateItem = (itemIds, { scrollPaper = false, scrollRail = false } = {}) => {
+    const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
     for (const node of activeElements) {
       node.classList.remove("is-active");
     }
+    for (const stale of card.querySelectorAll(
+      ".ats-cvp-note.is-active, .ats-svg-hl.is-active, .ats-svg-insert-pill.is-active, .ats-cvp-matched-chip.is-active"
+    )) {
+      stale.classList.remove("is-active");
+    }
     activeElements = [];
 
-    if (pdfView) {
-      const targets = pdfView.targetMap.get(itemId) || [];
-      for (const target of targets) {
-        target.classList.add("is-active");
-        activeElements.push(target);
-      }
-      if (scrollPaper && targets.length > 0 && typeof targets[0].scrollIntoView === "function") {
-        targets[0].scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    } else {
-      const lineNo = itemLineNoById.get(itemId);
-      const lineEl = lineElByNo.get(lineNo);
-      const targetEl = targetElByItemId.get(itemId);
+    let scrolledPaper = false;
+    let scrolledRail = false;
 
-      if (lineEl) {
-        lineEl.classList.add("is-active");
-        activeElements.push(lineEl);
-        if (scrollPaper && typeof lineEl.scrollIntoView === "function") {
-          lineEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    for (const itemId of ids) {
+      if (pdfView) {
+        const targets = pdfView.targetMap.get(itemId) || [];
+        for (const target of targets) {
+          target.classList.add("is-active");
+          activeElements.push(target);
+        }
+        if (scrollPaper && !scrolledPaper && targets.length > 0 && typeof targets[0].scrollIntoView === "function") {
+          targets[0].scrollIntoView({ behavior: "smooth", block: "center" });
+          scrolledPaper = true;
+        }
+      } else {
+        const lineNo = itemLineNoById.get(itemId);
+        const lineEl = lineElByNo.get(lineNo);
+        const targetEl = targetElByItemId.get(itemId);
+
+        if (lineEl) {
+          lineEl.classList.add("is-active");
+          activeElements.push(lineEl);
+          if (scrollPaper && !scrolledPaper && typeof lineEl.scrollIntoView === "function") {
+            lineEl.scrollIntoView({ behavior: "smooth", block: "center" });
+            scrolledPaper = true;
+          }
+        }
+        if (targetEl) {
+          targetEl.classList.add("is-active");
+          activeElements.push(targetEl);
+          if (!lineEl && scrollPaper && !scrolledPaper && typeof targetEl.scrollIntoView === "function") {
+            targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+            scrolledPaper = true;
+          }
         }
       }
-      if (targetEl) {
-        targetEl.classList.add("is-active");
-        activeElements.push(targetEl);
-        if (!lineEl && scrollPaper && typeof targetEl.scrollIntoView === "function") {
-          targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-      }
-    }
 
-    const noteEl = noteElByItemId.get(itemId);
-    if (noteEl) {
-      noteEl.classList.add("is-active");
-      activeElements.push(noteEl);
-      if (scrollRail && !noteEl.hidden && typeof noteEl.scrollIntoView === "function") {
-        noteEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      const noteEl = noteElByItemId.get(itemId);
+      if (noteEl) {
+        noteEl.classList.add("is-active");
+        activeElements.push(noteEl);
+        if (scrollRail && !scrolledRail && !noteEl.hidden && typeof noteEl.scrollIntoView === "function") {
+          noteEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          scrolledRail = true;
+        }
       }
     }
   };
@@ -1289,7 +1322,7 @@ function createCvPreviewCard(preview, modeLabel = "full") {
       chipBtn.type = "button";
       chipBtn.dataset.itemId = grp.firstId;
       chipBtn.addEventListener("click", () => {
-        activateItem(grp.firstId, { scrollPaper: true, scrollRail: false });
+        activateItem(grp.ids, { scrollPaper: true, scrollRail: false });
       });
       chipList.appendChild(chipBtn);
       for (const id of grp.ids) {
