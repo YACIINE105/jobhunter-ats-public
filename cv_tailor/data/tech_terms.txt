@@ -1,0 +1,189 @@
+# Tools / technologies the honesty checker watches for. If a rewritten line mentions one of these and
+# its source line(s) don't, the line is reverted. Add more any time (one per line).
+python
+r
+java
+c++
+c#
+go
+golang
+rust
+scala
+julia
+matlab
+sql
+nosql
+bash
+javascript
+typescript
+html
+css
+react
+node.js
+next.js
+vue.js
+express.js
+chart.js
+d3.js
+asp.net
+socket.io
+django
+flask
+fastapi
+streamlit
+gradio
+pandas
+numpy
+scipy
+polars
+matplotlib
+seaborn
+plotly
+tableau
+power bi
+looker
+excel
+scikit-learn
+xgboost
+lightgbm
+catboost
+statsmodels
+prophet
+arima
+pytorch
+tensorflow
+keras
+jax
+onnx
+tensorrt
+hugging face
+transformers
+bert
+gpt
+gpt-4
+gpt-4o
+llama
+mistral
+gemini
+claude
+t5
+whisper
+yolo
+opencv
+spacy
+nltk
+gensim
+langchain
+langgraph
+llamaindex
+crewai
+autogen
+openai api
+openai
+anthropic
+ollama
+vllm
+lora
+qlora
+peft
+rlhf
+dpo
+faiss
+chroma
+chromadb
+pinecone
+qdrant
+weaviate
+milvus
+pgvector
+elasticsearch
+opensearch
+redis
+mongodb
+postgresql
+mysql
+sqlite
+bigquery
+snowflake
+databricks
+spark
+pyspark
+hadoop
+kafka
+airflow
+dbt
+mlflow
+kubeflow
+dvc
+weights and biases
+wandb
+docker
+kubernetes
+terraform
+jenkins
+github actions
+gitlab ci
+amazon web services
+sagemaker
+lambda
+ec2
+s3
+google cloud platform
+vertex ai
+microsoft azure
+azure ml
+linux
+git
+graphql
+grpc
+rest api
+websocket
+celery
+rabbitmq
+nginx
+selenium
+playwright
+beautifulsoup
+scrapy
+jupyter
+colab
+kaggle
+unity
+ros
+arduino
+raspberry pi
+figma
+jira
+agile
+scrum
+retrieval-augmented generation
+vector database
+large language models
+fine-tuning
+prompt engineering
+computer vision
+natural language processing
+deep learning
+reinforcement learning
+time series
+forecasting
+a/b testing
+named entity recognition
+optical character recognition
+convolutional neural networks
+recurrent neural networks
+long short-term memory
+transformer
+diffusion models
+stable diffusion
+object detection
+image segmentation
+sentiment analysis
+recommendation systems
+anomaly detection
+clustering
+mlops
+ci/cd
+microservices
+production
+real-time

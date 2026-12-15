@@ -1,0 +1,7 @@
+fastapi
+python-multipart
+pydantic
+pdfplumber
+python-docx
+pypdf
+pyyaml

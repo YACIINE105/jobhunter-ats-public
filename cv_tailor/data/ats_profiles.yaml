@@ -1,0 +1,79 @@
+# Research-based ATS behaviour. Confidence: medium (vendor docs are thin). Patterns are regex searched in "host/path".
+defaults:
+  date_format: mon_yyyy
+  date_separator: " - "
+  max_pages: 2
+  link_style: url
+  headings:
+    summary: Summary
+    experience: Work Experience
+    projects: Projects
+    skills: Skills
+    education: Education
+    certificates: Certifications
+    achievements: Achievements
+    languages: Languages
+
+weights:
+  match_score:     {parse: 20, keyword: 35, evidence: 20, title: 10, qualifications: 15}
+  knockout_search: {parse: 20, keyword: 40, evidence: 20, title: 10, qualifications: 10}
+
+profiles:
+  - {id: workday,         name: Workday,            ranking_mode: match_score,     preferred_file: pdf,  url_patterns: ['myworkdayjobs\.com', 'myworkday\.com']}
+  - {id: taleo,           name: Oracle Taleo,       ranking_mode: match_score,     preferred_file: docx, url_patterns: ['taleo\.net']}
+  - {id: icims,           name: iCIMS,              ranking_mode: match_score,     preferred_file: docx, url_patterns: ['icims\.com']}
+  - {id: successfactors,  name: SAP SuccessFactors, ranking_mode: match_score,     preferred_file: docx, url_patterns: ['successfactors\.(com|eu)'], rules: {date_format: mm_yyyy}}
+  - {id: smartrecruiters, name: SmartRecruiters,    ranking_mode: match_score,     preferred_file: pdf,  url_patterns: ['smartrecruiters\.com']}
+  - {id: jobvite,         name: Jobvite,            ranking_mode: match_score,     preferred_file: docx, url_patterns: ['jobvite\.com']}
+  - {id: bullhorn,        name: Bullhorn,           ranking_mode: match_score,     preferred_file: docx, url_patterns: ['bullhornstaffing\.com', 'bullhorn\.com']}
+  - {id: greenhouse,      name: Greenhouse,         ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['greenhouse\.io']}
+  - {id: lever,           name: Lever,              ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['lever\.co']}
+  - {id: ashby,           name: Ashby,              ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['ashbyhq\.com']}
+  - {id: bamboohr,        name: BambooHR,           ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['bamboohr\.com']}
+  - {id: teamtailor,      name: Teamtailor,         ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['teamtailor\.com']}
+  - {id: personio,        name: Personio,           ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['personio\.(de|com)']}
+  - {id: recruitee,       name: Recruitee,          ranking_mode: knockout_search, preferred_file: pdf,  url_patterns: ['recruitee\.com']}
+  - {id: generic,         name: Unknown ATS,        ranking_mode: match_score,     preferred_file: pdf,  url_patterns: []}
+
+tips:
+  workday:
+    - "Workday ignores page headers/footers: keep contact details in the body (the template does)."
+    - "Answer knockout questions (work authorization, degree, years) truthfully; they filter before any match score."
+    - "Recruiters see a skills-match view: keep the JD's exact skill names in your bullets."
+  taleo:
+    - "Upload the DOCX: legacy Taleo parsers handle it more reliably than PDF."
+    - "Taleo ranks required vs desired criteria: required keywords in exact JD wording matter most."
+    - "Standard headings and Mon YYYY – Mon YYYY dates are required for work history to parse."
+  icims:
+    - "Upload the DOCX."
+    - "Contact details must be in the body, never in a header."
+    - "Put key hard skills both in the summary and in experience bullets."
+  successfactors:
+    - "Upload the DOCX."
+    - "Use MM/YYYY – MM/YYYY dates; month-less years break experience calculation."
+    - "Keep strict chronological sections with standard headings."
+  smartrecruiters:
+    - "The AI match favours skills shown in context: bullets beat a bare skills list."
+  jobvite:
+    - "Upload the DOCX."
+    - "Write acronyms with their full form (e.g. Natural Language Processing (NLP))."
+  bullhorn:
+    - "Upload the DOCX; agency recruiters search by exact skill and title."
+  greenhouse:
+    - "No automatic ranking: a recruiter reads your CV and searches by keyword."
+    - "Clean single-column PDF; exact JD skill names for boolean search."
+  lever:
+    - "No automatic ranking: recruiter search and screening questions."
+    - "Clear title / company / date lines; acronym plus full form."
+  ashby:
+    - "Structured human review; text PDF only (no image/Canva exports)."
+  bamboohr:
+    - "Small-company HR review; clear, readable PDF and honest answers to screening questions."
+  teamtailor:
+    - "Recruiter-driven; single-column PDF with role-aligned keywords."
+  personio:
+    - "Parsed into a profile automatically: standard dates and explicit job titles."
+  recruitee:
+    - "Stage-based human review; standard layout and keywords mapped to your experience."
+  generic:
+    - "Unknown ATS: the safest choice is the single-column PDF with standard headings, Mon YYYY dates and exact JD wording."

@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Hunter — Public 5-Lens ATS Checker</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 32'%3E%3Cpolygon points='6,0 18,0 12,32 0,32' fill='%23111110'/%3E%3Cpolygon points='24,14 36,14 30,32 18,32' fill='%23D9FF00'/%3E%3C/svg%3E" />
+  <script src="/static/js/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/fonts.css" />
+  <link rel="stylesheet" href="/static/css/login-juice-4.css" />
+  <link rel="stylesheet" href="/ats-static/ats.css" />
+</head>
+<body id="top" data-look="4" class="ats-page">
+  <header class="container site-header">
+    <a href="#top" class="brand" aria-label="Job Hunter home">
+      <svg width="36" height="32" viewBox="0 0 36 32" fill="none" aria-hidden="true">
+        <polygon points="6,0 18,0 12,32 0,32" fill="#111110" />
+        <polygon points="24,14 36,14 30,32 18,32" fill="#111110" />
+      </svg>
+      <span class="brand-wordmark">Job Hunter</span>
+    </a>
+
+    <nav class="nav-pill" aria-label="Primary">
+      <a href="#checker" class="nav-link">Checker</a>
+      <a href="#how-it-works" class="nav-link">How It Works</a>
+      <a href="#security" class="nav-link">Security</a>
+      <a href="#waitlist" class="nav-link">Waitlist</a>
+    </nav>
+
+    <a href="#checker" class="pill-btn pill-btn--dark">Run ATS Check</a>
+  </header>
+
+  <main>
+    <!-- Hero + Editorial 5-Lens Preview -->
+    <section class="ats-hero">
+      <div class="container ats-hero-grid">
+        <div class="ats-hero-copy">
+          <div class="hero-meta-strip ats-eyebrow-strip">
+            <span class="hero-meta-tag">5-Lens ATS Scoring</span>
+            <span class="hero-meta-tag">5 ATS Profiles</span>
+            <span class="hero-meta-tag">Deterministic · $0 LLM</span>
+          </div>
+          <h1 class="ats-hero-headline">See How Real ATS Parsers Score Your CV.</h1>
+          <p class="ats-hero-subcopy">
+            Run a full 5-lens CV-to-JD match, inspect a job description for required vs. preferred signals, or audit your CV's parseability before you apply.
+          </p>
+          <p class="ats-privacy-line" role="note" aria-label="Privacy notice">
+            <span class="ats-privacy-dot" aria-hidden="true"></span>
+            <span>Processed strictly in memory — deleted immediately after scoring, never stored or trained on.</span>
+          </p>
+        </div>
+
+        <div class="ats-hero-preview-wrap" aria-hidden="true">
+          <div class="ats-hero-volt-frame"></div>
+          <div class="ats-hero-preview-card">
+            <div class="ats-preview-head">
+              <span class="ats-preview-kicker">Live 5-Lens Preview</span>
+              <span class="ats-preview-profile">GREENHOUSE</span>
+            </div>
+            <div class="ats-preview-score-row">
+              <span class="ats-preview-badge">84</span>
+              <div class="ats-preview-score-meta">
+                <strong class="ats-preview-verdict">Strong ATS match</strong>
+                <span class="ats-preview-sub">Deterministic 5-lens breakdown</span>
+              </div>
+            </div>
+            <div class="ats-preview-bars">
+              <div class="ats-preview-row">
+                <span class="ats-preview-label">Parseability &amp; Format</span>
+                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--92"></span></span>
+                <span class="ats-preview-num">92%</span>
+              </div>
+              <div class="ats-preview-row">
+                <span class="ats-preview-label">Keyword Coverage</span>
+                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--84"></span></span>
+                <span class="ats-preview-num">84%</span>
+              </div>
+              <div class="ats-preview-row">
+                <span class="ats-preview-label">Impact &amp; Evidence</span>
+                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--78"></span></span>
+                <span class="ats-preview-num">78%</span>
+              </div>
+              <div class="ats-preview-row">
+                <span class="ats-preview-label">Role &amp; Title Alignment</span>
+                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--86"></span></span>
+                <span class="ats-preview-num">86%</span>
+              </div>
+              <div class="ats-preview-row">
+                <span class="ats-preview-label">Qualifications</span>
+                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--80"></span></span>
+                <span class="ats-preview-num">80%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Tab ATS Workbench -->
+    <section id="checker" class="ats-workbench-section">
+      <div class="container">
+        <div class="ats-workbench-card">
+          <div class="ats-tablist-wrap">
+            <div class="ats-tablist" role="tablist" aria-label="ATS check mode">
+              <button
+                type="button"
+                role="tab"
+                id="tab-full"
+                class="ats-tab"
+                data-mode="full"
+                aria-selected="true"
+                aria-controls="panel-full"
+              >
+                <span class="ats-tab-step">01</span>
+                <span>Full ATS Check</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-jd"
+                class="ats-tab"
+                data-mode="jd"
+                aria-selected="false"
+                aria-controls="panel-jd"
+              >
+                <span class="ats-tab-step">02</span>
+                <span>JD Analyzer</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tab-cv"
+                class="ats-tab"
+                data-mode="cv"
+                aria-selected="false"
+                aria-controls="panel-cv"
+              >
+                <span class="ats-tab-step">03</span>
+                <span>CV Self-Check</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Panel 1: Full ATS Check (CV + JD) -->
+          <div id="panel-full" class="ats-panel" role="tabpanel" aria-labelledby="tab-full">
+            <form id="full-form" class="ats-form" novalidate>
+              <div class="ats-form-grid">
+                <div class="ats-col">
+                  <div class="ats-field-head">
+                    <label class="form-label" for="full-file">Candidate CV</label>
+                    <div class="ats-seg-toggle">
+                      <button
+                        type="button"
+                        id="full-paste-toggle"
+                        class="ats-seg-btn"
+                        aria-pressed="false"
+                      >
+                        Paste CV text
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="ats-no-ocr-badge">
+                    <svg class="ats-badge-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10" />
+                      <line x1="12" y1="8" x2="12" y2="12" />
+                      <line x1="12" y1="16" x2="12.01" y2="16" />
+                    </svg>
+                    <span>Parseable PDF / DOCX / TXT only (≤ 2 MB) — No OCR</span>
+                  </div>
+
+                  <label id="full-dropzone" class="ats-dropzone" for="full-file">
+                    <input
+                      id="full-file"
+                      class="ats-file-input"
+                      type="file"
+                      accept=".pdf,.docx,.txt"
+                    />
+                    <span class="ats-dropzone-icon" aria-hidden="true">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="17 8 12 3 7 8" />
+                        <line x1="12" y1="3" x2="12" y2="15" />
+                      </svg>
+                    </span>
+                    <span class="ats-dropzone-title">
+                      Drop your CV here, or <span class="ats-dropzone-link">browse files</span>
+                    </span>
+                    <span class="ats-dropzone-hint">
+                      Text-selectable PDF, DOCX, or TXT up to 2 MB.
+                    </span>
+                  </label>
+
+                  <div id="full-file-pill" class="ats-file-pill" hidden>
+                    <span class="ats-file-pill-name"></span>
+                    <span class="ats-file-pill-size"></span>
+                    <button type="button" id="full-file-clear" class="ats-file-clear">Remove</button>
+                  </div>
+
+                  <textarea
+                    id="full-cv-text"
+                    class="ats-textarea ats-textarea--tall"
+                    placeholder="Paste your plain-text CV here..."
+                    aria-label="Paste CV text"
+                    hidden
+                  ></textarea>
+
+                  <div class="form-group ats-profile-group">
+                    <label class="form-label" for="full-ats-profile">Target ATS Profile</label>
+                    <select id="full-ats-profile" class="form-input ats-select">
+                      <option value="generic">Generic ATS (Balanced)</option>
+                      <option value="greenhouse">Greenhouse</option>
+                      <option value="lever">Lever</option>
+                      <option value="workday">Workday</option>
+                      <option value="ashby">Ashby</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="ats-col">
+                  <div class="ats-field-head">
+                    <label class="form-label" for="full-jd-text">Job Description</label>
+                    <span class="ats-field-tag">Required</span>
+                  </div>
+                  <textarea
+                    id="full-jd-text"
+                    class="ats-textarea ats-textarea--tall"
+                    placeholder="Paste the full job description, including requirements, responsibilities, and preferred qualifications..."
+                    required
+                  ></textarea>
+                  <div class="ats-field-meta">
+                    <span>Include full requirements and nice-to-haves for accurate tiering.</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ats-form-footer">
+                <div id="full-error" class="ats-inline-error" role="alert" aria-live="polite" hidden></div>
+                <button type="submit" id="full-submit" class="pill-btn pill-btn--dark ats-submit-btn">
+                  Run 5-Lens Check
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Panel 2: JD Analyzer -->
+          <div id="panel-jd" class="ats-panel" role="tabpanel" aria-labelledby="tab-jd" hidden>
+            <form id="jd-form" class="ats-form" novalidate>
+              <div class="ats-meta-inputs">
+                <div class="form-group">
+                  <label class="form-label" for="jd-title">Role Title (optional)</label>
+                  <input
+                    id="jd-title"
+                    class="form-input"
+                    type="text"
+                    placeholder="e.g. Senior Backend Engineer"
+                  />
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="jd-company">Company (optional)</label>
+                  <input
+                    id="jd-company"
+                    class="form-input"
+                    type="text"
+                    placeholder="e.g. Acme Labs"
+                  />
+                </div>
+              </div>
+
+              <div class="ats-col">
+                <div class="ats-field-head">
+                  <label class="form-label" for="jd-only-text">Job Description</label>
+                  <span class="ats-field-tag">No CV needed</span>
+                </div>
+                <textarea
+                  id="jd-only-text"
+                  class="ats-textarea ats-textarea--tall"
+                  placeholder="Paste any job description to extract required skills, preferred qualifications, seniority cues, and ATS keywords..."
+                  required
+                ></textarea>
+              </div>
+
+              <div class="ats-form-footer">
+                <div id="jd-error" class="ats-inline-error" role="alert" aria-live="polite" hidden></div>
+                <button type="submit" id="jd-submit" class="pill-btn pill-btn--dark ats-submit-btn">
+                  Analyze Job Description
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Panel 3: CV Self-Check -->
+          <div id="panel-cv" class="ats-panel" role="tabpanel" aria-labelledby="tab-cv" hidden>
+            <form id="cv-form" class="ats-form" novalidate>
+              <div class="ats-col">
+                <div class="ats-field-head">
+                  <label class="form-label" for="cv-file">Candidate CV</label>
+                  <div class="ats-seg-toggle">
+                    <button
+                      type="button"
+                      id="cv-paste-toggle"
+                      class="ats-seg-btn"
+                      aria-pressed="false"
+                    >
+                      Paste CV text
+                    </button>
+                  </div>
+                </div>
+
+                <div class="ats-no-ocr-badge">
+                  <svg class="ats-badge-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                  <span>Parseable PDF / DOCX / TXT only (≤ 2 MB) — No OCR</span>
+                </div>
+
+                <label id="cv-dropzone" class="ats-dropzone" for="cv-file">
+                  <input
+                    id="cv-file"
+                    class="ats-file-input"
+                    type="file"
+                    accept=".pdf,.docx,.txt"
+                  />
+                  <span class="ats-dropzone-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                  </span>
+                  <span class="ats-dropzone-title">
+                    Drop your CV here, or <span class="ats-dropzone-link">browse files</span>
+                  </span>
+                  <span class="ats-dropzone-hint">
+                    Text-selectable PDF, DOCX, or TXT up to 2 MB.
+                  </span>
+                </label>
+
+                <div id="cv-file-pill" class="ats-file-pill" hidden>
+                  <span class="ats-file-pill-name"></span>
+                  <span class="ats-file-pill-size"></span>
+                  <button type="button" id="cv-file-clear" class="ats-file-clear">Remove</button>
+                </div>
+
+                <textarea
+                  id="cv-only-text"
+                  class="ats-textarea ats-textarea--tall"
+                  placeholder="Paste your plain-text CV here..."
+                  aria-label="Paste CV text"
+                  hidden
+                ></textarea>
+              </div>
+
+              <div class="ats-form-footer">
+                <div id="cv-error" class="ats-inline-error" role="alert" aria-live="polite" hidden></div>
+                <button type="submit" id="cv-submit" class="pill-btn pill-btn--dark ats-submit-btn">
+                  Audit CV Parseability
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results Mount -->
+    <section id="results-root" class="ats-results-section" aria-live="polite" hidden></section>
+
+    <!-- How It Works: 5-Lens Reference Band -->
+    <section id="how-it-works" class="ats-lenses-band">
+      <div class="container">
+        <div class="ats-band-head">
+          <h2 class="ats-band-title">How the 5-Lens ATS Score Works</h2>
+          <p class="ats-band-sub">
+            Deterministic, transparent scoring modeled on modern applicant tracking pipelines.
+          </p>
+        </div>
+
+        <div class="ats-lens-explainer-grid">
+          <article class="ats-explainer-card">
+            <span class="ats-explainer-weight">01 · 20%</span>
+            <h3 class="ats-explainer-title">Parseability &amp; Format</h3>
+            <p class="ats-explainer-desc">
+              Verifies clean text extraction, standard section headers, single-column order, and font glyph hygiene.
+            </p>
+          </article>
+          <article class="ats-explainer-card">
+            <span class="ats-explainer-weight">02 · 30%</span>
+            <h3 class="ats-explainer-title">Keyword Coverage</h3>
+            <p class="ats-explainer-desc">
+              Scores must-have, important, and nice-to-have skills extracted directly from the job description.
+            </p>
+          </article>
+          <article class="ats-explainer-card">
+            <span class="ats-explainer-weight">03 · 20%</span>
+            <h3 class="ats-explainer-title">Impact &amp; Evidence</h3>
+            <p class="ats-explainer-desc">
+              Measures quantified outcomes, action verbs, and measurable proof across experience bullets.
+            </p>
+          </article>
+          <article class="ats-explainer-card">
+            <span class="ats-explainer-weight">04 · 15%</span>
+            <h3 class="ats-explainer-title">Role &amp; Title Alignment</h3>
+            <p class="ats-explainer-desc">
+              Compares your career trajectory, target job titles, and seniority cues against the role scope.
+            </p>
+          </article>
+          <article class="ats-explainer-card">
+            <span class="ats-explainer-weight">05 · 15%</span>
+            <h3 class="ats-explainer-title">Qualifications</h3>
+            <p class="ats-explainer-desc">
+              Checks years of experience, degrees, certifications, and hard eligibility filters.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Compact Security Trust Strip -->
+    <section id="security" class="ats-workbench-section">
+      <div class="container">
+        <div class="ats-privacy-strip">
+          <span class="ats-privacy-dot" aria-hidden="true"></span>
+          <p class="ats-privacy-text">
+            <strong>Isolated In-Memory Execution:</strong> Uploads are parsed without OCR fallback, database writes, or external LLM calls, and discarded as soon as your report renders.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Early Access Waitlist -->
+    <section id="waitlist" class="ats-waitlist-band">
+      <div class="container">
+        <div class="ats-waitlist-card">
+          <div>
+            <span class="ats-waitlist-kicker">Early Access</span>
+            <h2 class="ats-waitlist-title">Want the full self-hosted Job Hunter OS?</h2>
+            <p class="ats-waitlist-desc">
+              Join the waitlist for multi-board job discovery, PostgreSQL workspace sync, and truthful Google XYZ CV tailoring.
+            </p>
+          </div>
+
+          <form id="waitlist-form" class="ats-waitlist-form" novalidate>
+            <label class="ats-sr-only" for="waitlist-email">Email address</label>
+            <input
+              id="waitlist-email"
+              class="form-input ats-waitlist-input"
+              type="email"
+              placeholder="you@example.com"
+              autocomplete="email"
+              required
+            />
+            <button type="submit" class="pill-btn pill-btn--dark ats-waitlist-btn">
+              Join Waitlist
+            </button>
+            <div id="waitlist-status" class="ats-waitlist-feedback" aria-live="polite" hidden></div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer ats-footer">
+    <div class="container">
+      <div class="ats-footer-brand">
+        <a href="#top" class="footer-brand">
+          <svg width="36" height="32" viewBox="0 0 36 32" fill="none" aria-hidden="true">
+            <polygon points="6,0 18,0 12,32 0,32" fill="#ffffff" />
+            <polygon points="24,14 36,14 30,32 18,32" fill="#e3ff00" />
+          </svg>
+          <span class="footer-wordmark">Job Hunter</span>
+        </a>
+      </div>
+      <div class="footer-legal-band ats-footer-meta">
+        <span>Job Hunter — Public 5-Lens ATS Checker</span>
+        <span>In-Memory Sandbox · Parseable PDF/DOCX/TXT (≤ 2 MB)</span>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="/ats-static/app.js"></script>
+</body>
+</html>
