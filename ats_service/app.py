@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from cv_tailor import ats_score
 from cv_tailor.ats.profiles import load_profiles
-from cv_tailor.format_checks import HEADINGS, _heading_present, check_formatting
+from cv_tailor.format_checks import HEADINGS, check_formatting
 from cv_tailor.jd_fallback import fallback_extract_jd
 from cv_tailor.models import CVData, JDData, Report
 from cv_tailor.parse_cv import ParsedCV, ParsedLink, count_glyph_corruption
@@ -63,6 +63,25 @@ _METRIC_RE = re.compile(
     re.I,
 )
 _RAW_BULLET_RE = re.compile(r"^\s*(?:[-*•●▪◦‣–—]|\d+[.)])\s+(.+)$")
+_HEADING_SPLIT_RE = re.compile(r"\s*(?:,|&|/|\||·|\band\b)\s*", re.IGNORECASE)
+
+
+def _heading_present(lines: list[str], names: list[str]) -> bool:
+    for line in lines:
+        if _RAW_BULLET_RE.match(line):
+            continue
+        n = normalize(line)
+        if n in names or any(n.startswith(x) and len(n) <= len(x) + 12 for x in names):
+            return True
+        parts = _HEADING_SPLIT_RE.split(line)
+        if len(parts) > 1:
+            for part in parts:
+                pn = normalize(part)
+                if not pn:
+                    continue
+                if pn in names or any(pn.startswith(x) and len(pn) <= len(x) + 12 for x in names):
+                    return True
+    return False
 
 # ---------------------------------------------------------------------------
 # Rate limiter & concurrency guard
@@ -536,7 +555,7 @@ async def check_cv(
     cv_data, _cv_warnings = fallback_extract_cv(clean_cv_text, links=parsed.links)
     formatting_issues = check_formatting(cv_data, parsed, None)
 
-    short_lines = [ln.strip() for ln in parsed.text.splitlines() if 0 < len(ln.strip()) < 40]
+    short_lines = [ln.strip() for ln in parsed.text.splitlines() if 0 < len(ln.strip()) < 64]
     sections_found: list[str] = []
     sections_missing: list[str] = []
     for heading, aliases in HEADINGS.items():

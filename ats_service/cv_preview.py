@@ -134,6 +134,10 @@ _METRIC_RE = re.compile(
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
 _WS_RE = re.compile(r"\s+")
+_LEADING_CID_RE = re.compile(r"^(\s*)(?:\(cid:\d+\)\s*)+")
+_CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
+_CID_FULL_RE = re.compile(r"^\(cid:\d+\)$")
+_HEADING_SPLIT_RE = re.compile(r"\s*(?:,|&|/|\||·|\band\b)\s*", re.IGNORECASE)
 
 _CORE_SECTIONS: tuple[str, ...] = ("Summary", "Experience", "Skills", "Education")
 _MISSING_SECTION_SUGGESTIONS: dict[str, str] = {
@@ -157,6 +161,19 @@ _MISSING_HEADINGS_ISSUE_RE = re.compile(
 def _norm_heading(text: str) -> str:
     cleaned = _NON_ALNUM_RE.sub(" ", text.lower())
     return _WS_RE.sub(" ", cleaned).strip()
+
+
+def _indefinite_article(word: str) -> str:
+    clean = word.strip().lower()
+    return "an" if clean[:1] in {"a", "e", "i", "o", "u"} else "a"
+
+
+def _normalize_cid_line(line: str) -> str:
+    if _LEADING_CID_RE.match(line):
+        line = _LEADING_CID_RE.sub(r"\1• ", line, count=1)
+    if _CID_TOKEN_RE.search(line):
+        line = _CID_TOKEN_RE.sub("", line)
+    return line
 
 
 def _is_bold_line(word_spans: list[tuple[int, int, dict[str, Any]]] | None) -> bool:
@@ -198,7 +215,7 @@ def _bullet_body_span(line: str, bullet_match: re.Match[str] | None) -> tuple[in
 
 def _detect_heading_section(line: str) -> str | None:
     stripped = line.strip()
-    if not stripped or len(stripped) > 48:
+    if not stripped or len(stripped) > 64:
         return None
     if _BULLET_RE.match(line):
         return None
@@ -212,6 +229,14 @@ def _detect_heading_section(line: str) -> str | None:
         for alias in aliases:
             if norm == alias or (norm.startswith(alias + " ") and len(norm) <= len(alias) + 12):
                 return section
+    parts = _HEADING_SPLIT_RE.split(stripped)
+    if len(parts) > 1:
+        part_norms = [pn for pn in (_norm_heading(p) for p in parts) if pn]
+        for section, aliases in _SECTION_ALIASES.items():
+            for p_norm in part_norms:
+                for alias in aliases:
+                    if p_norm == alias or (p_norm.startswith(alias + " ") and len(p_norm) <= len(alias) + 12):
+                        return section
     return None
 
 
@@ -322,16 +347,22 @@ def _group_page_words_into_lines(words: list[dict[str, Any]]) -> list[dict[str, 
         parts: list[str] = []
         word_spans: list[tuple[int, int, dict[str, Any]]] = []
         cursor = 0
-        for idx_w, w in enumerate(ordered):
-            token = str(w.get("t") or "")
-            if not token:
+        for _idx_w, w in enumerate(ordered):
+            word_text = str(w.get("t") or "")
+            if not word_text:
                 continue
+            if not parts and _CID_FULL_RE.fullmatch(word_text.strip()):
+                word_text = "•"
+            elif _CID_TOKEN_RE.search(word_text):
+                word_text = _CID_TOKEN_RE.sub("", word_text).strip()
+                if not word_text:
+                    continue
             if parts:
                 parts.append(" ")
                 cursor += 1
             start = cursor
-            parts.append(token)
-            cursor += len(token)
+            parts.append(word_text)
+            cursor += len(word_text)
             word_spans.append((start, cursor, w))
         if not word_spans:
             continue
@@ -608,7 +639,7 @@ def _annotate_pages_layout(
             t_page = int(target_vl["page_no"])
             mx0, mx1, p_height = page_margins.get(t_page, (36.0, 576.0, 792.0))
             hint["page_no"] = t_page
-            hint["y"] = round(min(float(target_vl["bottom"]) + 2.0, max(0.0, p_height - 4.0)), 1)
+            hint["y"] = round(min(float(target_vl["bottom"]) + 5.0, max(0.0, p_height - 16.0)), 1)
             hint["x0"] = mx0
             hint["x1"] = mx1
         elif annotated_pages:
@@ -657,7 +688,8 @@ def build_cv_preview(
     inline_edit_count = 0
     matched_count = 0
 
-    for idx, line in enumerate(visible_lines, start=1):
+    for idx, raw_line in enumerate(visible_lines, start=1):
+        line = _normalize_cid_line(raw_line)
         stripped = line.strip()
         if not stripped:
             lines_out.append(
@@ -915,7 +947,7 @@ def build_cv_preview(
             target_line_no=m_line,
             target_section=sec_key,
             category="missing_section",
-            title=f"Add a {sec} section",
+            title=f"Add {_indefinite_article(sec)} {sec} section",
             suggestion=_MISSING_SECTION_SUGGESTIONS[sec],
         )
 

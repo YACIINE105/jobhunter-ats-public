@@ -1649,7 +1649,13 @@
   stroke: #DC2626;
   stroke-width: 1.2;
   stroke-dasharray: 4 3;
+  stroke-opacity: 0.55;
   cursor: pointer;
+}
+
+.ats-svg-insert-group:hover .ats-svg-insert-line,
+.ats-svg-insert-group:has(.is-active) .ats-svg-insert-line {
+  stroke-opacity: 1;
 }
 
 .ats-svg-insert-pill {

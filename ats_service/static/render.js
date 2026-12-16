@@ -342,6 +342,56 @@ function pluralize(count, singular, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+function fitOverlappingSvgWords(svg) {
+  if (!svg || !svg.isConnected) return;
+  const nodes = svg.querySelectorAll("text.ats-svg-word");
+  if (!nodes.length) return;
+
+  const items = [];
+  for (const node of nodes) {
+    const x = Number(node.getAttribute("x"));
+    const y = Number(node.getAttribute("y"));
+    const fontSize = Number(node.getAttribute("font-size"));
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(fontSize) || fontSize <= 0) {
+      continue;
+    }
+    items.push({ node, x, y, fontSize });
+  }
+
+  const rows = [];
+  for (const item of items) {
+    let targetRow = null;
+    for (const row of rows) {
+      if (Math.abs(item.y - row.y) <= 2.5) {
+        targetRow = row;
+        break;
+      }
+    }
+    if (targetRow) {
+      targetRow.items.push(item);
+    } else {
+      rows.push({ y: item.y, items: [item] });
+    }
+  }
+
+  for (const row of rows) {
+    if (row.items.length < 2) continue;
+    row.items.sort((a, b) => a.x - b.x);
+    for (let i = 0; i < row.items.length - 1; i += 1) {
+      const curr = row.items[i];
+      const next = row.items[i + 1];
+      const avail = next.x - curr.x - 1.5;
+      if (avail > 4 && typeof curr.node.getComputedTextLength === "function") {
+        const len = curr.node.getComputedTextLength();
+        if (len > avail) {
+          const scaled = Math.max(5.5, (curr.fontSize * avail) / len).toFixed(2);
+          curr.node.setAttribute("font-size", scaled);
+        }
+      }
+    }
+  }
+}
+
 function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {}) {
   const pages = Array.isArray(preview?.pages_layout) ? preview.pages_layout : [];
   const rawHints = Array.isArray(preview?.insertion_hints) ? preview.insertion_hints : [];
@@ -475,6 +525,13 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
     const words = Array.isArray(p?.words) ? p.words : [];
     for (const w of words) {
       if (!w) continue;
+      let wordText = String(w.t ?? "");
+      if (/^\(cid:\d+\)$/.test(wordText.trim())) {
+        wordText = "•";
+      } else if (/\(cid:\d+\)/.test(wordText)) {
+        wordText = wordText.replace(/\(cid:\d+\)/g, "").trim();
+        if (!wordText) continue;
+      }
       const wordAttrs = {
         class: "ats-svg-word",
         x: Number(w.x0) || 0,
@@ -483,7 +540,7 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
         "font-weight": w.b ? "700" : "400",
         "font-style": w.i ? "italic" : "normal",
       };
-      const textNode = svgEl("text", wordAttrs, w.t ?? "");
+      const textNode = svgEl("text", wordAttrs, wordText);
       svg.appendChild(textNode);
     }
 
@@ -566,13 +623,14 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
           y2: y,
         })
       );
+      const pillY = Math.min(height - 12, y);
       const insPill = svgEl("rect", {
         class: "ats-svg-insert-pill",
-        x: width - 122,
-        y: y - 8,
-        width: 94,
-        height: 16,
-        rx: 8,
+        x: width - 88,
+        y: pillY - 7,
+        width: 76,
+        height: 14,
+        rx: 7,
       });
       insGroup.appendChild(insPill);
       insGroup.appendChild(
@@ -580,8 +638,8 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
           "text",
           {
             class: "ats-svg-insert-label",
-            x: width - 75,
-            y: y + 3,
+            x: width - 50,
+            y: pillY + 2.5,
             "text-anchor": "middle",
           },
           `${pinNo} · INSERT HERE`
@@ -608,6 +666,7 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
 
     pageCard.appendChild(svg);
     stack.appendChild(pageCard);
+    requestAnimationFrame(() => fitOverlappingSvgWords(svg));
   });
 
   const applyFilter = (mode) => {

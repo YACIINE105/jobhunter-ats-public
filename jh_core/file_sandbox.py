@@ -462,6 +462,11 @@ def _apply_child_limits() -> None:
         pass
 
 
+_CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
+_CID_FULL_RE = re.compile(r"^\(cid:(\d+)\)$")
+_BULLET_CID_NUMS = frozenset({"127", "183", "149", "8226", "117"})
+
+
 def _extract_pdf_pages_layout(tmp_path: str) -> list[dict[str, Any]]:
     """Extract compact per-page word geometry and horizontal rules via pdfplumber."""
     import pdfplumber
@@ -484,6 +489,24 @@ def _extract_pdf_pages_layout(tmp_path: str) -> list[dict[str, Any]]:
                 x1 = float(w.get("x1", 0.0))
                 top = float(w.get("top", 0.0))
                 bottom = float(w.get("bottom", 0.0))
+
+                cid_match = _CID_FULL_RE.fullmatch(text.strip())
+                if cid_match is not None:
+                    has_following_word = any(
+                        other is not w
+                        and abs(float(other.get("top", 0.0)) - top) <= 3.5
+                        and float(other.get("x0", 0.0)) > x0
+                        for other in raw_words
+                    )
+                    if cid_match.group(1) in _BULLET_CID_NUMS or has_following_word:
+                        text = "•"
+                    else:
+                        continue
+                elif _CID_TOKEN_RE.search(text):
+                    text = _CID_TOKEN_RE.sub("", text).strip()
+                    if not text:
+                        continue
+
                 size_raw = w.get("size")
                 size = float(size_raw) if size_raw is not None else max(0.0, bottom - top)
                 fontname = str(w.get("fontname") or "").lower()
