@@ -1035,6 +1035,99 @@ def _count_anchor_matches(anchor: str, folded_lines: list[str]) -> int:
     return total
 
 
+def _line_matches_header(
+    line_text: str,
+    header_folded: list[str],
+    header_norm_lines: list[str],
+) -> bool:
+    """Return True when ``line_text`` matches a header line (normalized or high token overlap)."""
+    if not line_text or not header_folded:
+        return False
+    lt_fold = _WS_RE.sub(" ", line_text).strip()
+    lt_norm = _norm_heading(lt_fold)
+    if not lt_norm:
+        return False
+    for h_fold, h_norm in zip(header_folded, header_norm_lines, strict=True):
+        if lt_fold == h_fold or (lt_norm and lt_norm == h_norm):
+            return True
+    lt_tokens = set(lt_norm.split())
+    if len(lt_tokens) >= 2:
+        for h_norm in header_norm_lines:
+            h_tokens = set(h_norm.split())
+            if not h_tokens:
+                continue
+            overlap = len(lt_tokens & h_tokens)
+            union = len(lt_tokens | h_tokens)
+            if union > 0 and (overlap / union) >= 0.75:
+                return True
+            if lt_tokens.issubset(h_tokens) and (overlap / len(h_tokens)) >= 0.6:
+                return True
+    return False
+
+
+def _match_project_index_for_line(
+    line_text: str,
+    projects: list[dict[str, Any]],
+    project_lines: list[str] | None = None,
+) -> int | None:
+    """Return the unique project index whose header line matches ``line_text``, or None."""
+    if not line_text or not projects:
+        return None
+    stripped_lt = line_text.strip()
+    if _BULLET_RE.match(stripped_lt):
+        return None
+    lt_norm = _norm_heading(stripped_lt)
+    if not lt_norm:
+        return None
+    lt_tokens = {t for t in lt_norm.split() if t not in _MATCH_STOPWORDS}
+
+    best_score = 0
+    best_idx: int | None = None
+    best_count = 0
+
+    for idx, proj in enumerate(projects):
+        score = 0
+        pl_norm = ""
+        if project_lines and idx < len(project_lines):
+            pl_norm = _norm_heading(project_lines[idx])
+            if pl_norm and lt_norm == pl_norm:
+                score = max(score, 200 + len(pl_norm))
+
+        pname = _WS_RE.sub(" ", str(proj.get("name") or "")).strip()
+        pname_norm = _norm_heading(pname)
+        if pname_norm:
+            # When parsed project header lines are known, reject long prose lines mentioning a name.
+            within_header_len = True
+            if pl_norm and lt_norm != pl_norm:
+                within_header_len = len(lt_norm) <= max(len(pl_norm), len(pname_norm)) * 1.6 + 24
+            if within_header_len:
+                if len(pname_norm) >= 2 and re.search(
+                    r"(?<!\w)" + re.escape(pname_norm) + r"(?!\w)",
+                    lt_norm,
+                ):
+                    base = 100 if len(pname_norm) >= 4 else 90
+                    score = max(score, base + len(pname_norm))
+                else:
+                    proj_tokens = [t for t in pname_norm.split() if t not in _MATCH_STOPWORDS]
+                    if len(proj_tokens) >= 2 and lt_tokens:
+                        proj_set = set(proj_tokens)
+                        overlap = len(proj_set & lt_tokens)
+                        ratio = overlap / len(proj_set)
+                        if overlap >= 2 and ratio >= 0.75:
+                            score = max(score, int(60 * ratio) + overlap)
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+            best_count = 1
+        elif score > 0 and score == best_score:
+            best_count += 1
+
+    if best_idx is None or best_count != 1:
+        return None
+    return best_idx
+
+
 def _merge_extracted_links(
     header: dict[str, Any],
     projects: list[dict[str, Any]],
@@ -1042,13 +1135,17 @@ def _merge_extracted_links(
     *,
     header_lines: list[str] | None = None,
     body_lines: list[str] | None = None,
+    project_lines: list[str] | None = None,
 ) -> list[dict[str, str]]:
     """Classify and merge safe extracted hyperlinks per WP1 rules 1-4.
 
     Returns validated ``inline_links`` (``[{"anchor": ..., "url": ...}, ...]``).
+    Disambiguates repeated anchors (e.g. ``GitHub`` in header and multiple projects)
+    using optional ``line_text`` and official profile URL shape.
     Never truncates destinations and never appends unmatched URLs to visible text.
     """
     header_folded = [_WS_RE.sub(" ", ln).strip() for ln in (header_lines or ()) if ln and ln.strip()]
+    header_norm_lines = [_norm_heading(ln) for ln in header_folded]
     body_folded = [_WS_RE.sub(" ", ln).strip() for ln in (body_lines or ()) if ln and ln.strip()]
 
     # Preserve existing literal project.url entries
@@ -1089,11 +1186,13 @@ def _merge_extracted_links(
         return f"mailto:{email}" if email else ""
 
     # Step 0: validate every source link independently (no truncation)
-    validated_items: list[tuple[str, str]] = []
+    validated_items: list[tuple[str, str, str]] = []
     for item in links:
+        raw_line_text: Any = ""
         if isinstance(item, dict):
             raw_url = item.get("url")
             raw_anchor = item.get("anchor", "")
+            raw_line_text = item.get("line_text", "")
             if raw_anchor is None:
                 raw_anchor = ""
             if not isinstance(raw_url, str) or not isinstance(raw_anchor, str):
@@ -1101,9 +1200,11 @@ def _merge_extracted_links(
         elif isinstance(item, str):
             raw_url = item
             raw_anchor = ""
+            raw_line_text = ""
         else:
             raw_url = getattr(item, "url", None)
             raw_anchor = getattr(item, "anchor", "")
+            raw_line_text = getattr(item, "line_text", "")
             if raw_anchor is None:
                 raw_anchor = ""
             if not isinstance(raw_url, str) or not isinstance(raw_anchor, str):
@@ -1123,7 +1224,8 @@ def _merge_extracted_links(
         if len(anchor) > MAX_SHORT_TEXT_CHARS:
             continue
 
-        validated_items.append((url, anchor))
+        line_text = _clean_link_anchor(raw_line_text)[:300] if isinstance(raw_line_text, str) else ""
+        validated_items.append((url, anchor, line_text))
 
     # Index project names (whitespace-folded, case-sensitive) for non-ambiguous project.url preservation
     project_name_indices: dict[str, list[int]] = {}
@@ -1152,25 +1254,43 @@ def _merge_extracted_links(
                 return True
         return False
 
+    # Pre-scan for conflicting destinations bound to the same (project_idx, anchor) via line_text
+    proj_anchor_dest_keys: dict[tuple[int, str], set[str]] = {}
+    for url, anchor, line_text in validated_items:
+        url_key = _canonical_url_key(url)
+        if not url_key or not line_text or not anchor:
+            continue
+        if _extract_mailto_address(url) or _is_promotable_profile_url(url) or _is_pr_or_issue_url(url):
+            continue
+        if _line_matches_header(line_text, header_folded, header_norm_lines):
+            continue
+        p_idx = _match_project_index_for_line(line_text, projects, project_lines)
+        if p_idx is not None:
+            proj_anchor_dest_keys.setdefault((p_idx, anchor), set()).add(url_key)
+
     # Apply Rules 1-3 in order and collect Rule 4 inline candidates
     header_candidates: list[tuple[str, str, bool]] = []
     inline_candidates: list[tuple[str, str, str, int]] = []  # (anchor, url, url_key, body_hits)
     label_dest_keys: dict[str, set[str]] = {}
 
-    for url, anchor in validated_items:
+    for url, anchor, line_text in validated_items:
         url_key = _canonical_url_key(url)
         if not url_key:
             continue
         mailto_addr = _extract_mailto_address(url)
         header_hits = _count_anchor_matches(anchor, header_folded) if anchor else 0
         body_hits = _count_anchor_matches(anchor, body_folded) if anchor else 0
+        matched_header_line = (
+            _line_matches_header(line_text, header_folded, header_norm_lines) if line_text else False
+        )
+        is_profile = _is_promotable_profile_url(url)
 
         # Rule 1: mailto handling
         if mailto_addr:
             active_email = str(header.get("email") or "").strip().lower()
             if active_email and mailto_addr.lower() == active_email:
                 continue
-            if header_hits > 0 and body_hits == 0:
+            if (header_hits > 0 and body_hits == 0) or (matched_header_line and header_hits > 0):
                 if not active_email:
                     header["email"] = mailto_addr
                 continue
@@ -1180,7 +1300,36 @@ def _merge_extracted_links(
             # Ambiguous cross-section or unmatched mailto is skipped
             continue
 
-        # Ambiguous cross-section match -> skip completely
+        # Line-context disambiguation for repeated anchors (e.g. "GitHub" in header + projects)
+        matched_proj_idx: int | None = None
+        if line_text and not is_profile and not _is_pr_or_issue_url(url) and not matched_header_line:
+            matched_proj_idx = _match_project_index_for_line(line_text, projects, project_lines)
+
+        if matched_header_line and matched_proj_idx is None and (header_hits > 0 or is_profile):
+            header_candidates.append((url, url_key, True))
+            continue
+
+        if is_profile and header_hits > 0 and (matched_header_line or not line_text):
+            header_candidates.append((url, url_key, True))
+            continue
+
+        if matched_proj_idx is not None and not matched_header_line:
+            if anchor and len(proj_anchor_dest_keys.get((matched_proj_idx, anchor), ())) > 1:
+                continue
+            proj = projects[matched_proj_idx]
+            existing_proj_url = str(proj.get("url") or "").strip()
+            if not existing_proj_url:
+                proj["url"] = url
+                project_url_keys.add(url_key)
+                project_titles_by_url.setdefault(url_key, []).append(
+                    _WS_RE.sub(" ", str(proj.get("name") or "")).strip()
+                )
+                continue
+            if _canonical_url_key(existing_proj_url) == url_key:
+                continue
+            # Project already has a different URL: fall through so distinct inline anchors (e.g. Demo) survive.
+
+        # Ambiguous cross-section match without line_text disambiguation -> skip completely
         if header_hits > 0 and body_hits > 0:
             continue
 
@@ -1195,7 +1344,7 @@ def _merge_extracted_links(
         # Rule 3: header-only web anchors OR exact official profile shapes without anchor evidence
         if header_hits > 0 and body_hits == 0:
             header_candidates.append((url, url_key, True))
-        elif _is_promotable_profile_url(url):
+        elif is_profile:
             header_candidates.append((url, url_key, False))
 
     # Rule 3 finalization: deduplicate header.links ignoring scheme/host case & trailing slash, cap at MAX_LINKS
@@ -1422,6 +1571,7 @@ def extract_cv_ast(
     last_target: str | None = None
     header_raw_lines: list[str] = []
     body_raw_lines: list[str] = []
+    project_raw_lines: list[str] = []
 
     def _add_unclassified(text: str, suggested: str) -> None:
         nonlocal last_target
@@ -1623,6 +1773,7 @@ def extract_cv_ast(
                 pass
             elif _is_entry_header(cleaned_line, bold_lines) and len(projects) < MAX_PROJECTS:
                 projects.append(_parse_project_header(cleaned_line))
+                project_raw_lines.append(cleaned_line)
                 last_target = None
             elif projects and len(projects[-1]["bullets"]) < MAX_BULLETS_PER_ENTRY:
                 projects[-1]["bullets"].append(cleaned_line[:MAX_BULLET_CHARS])
@@ -1729,6 +1880,7 @@ def extract_cv_ast(
         links,
         header_lines=header_raw_lines,
         body_lines=body_raw_lines,
+        project_lines=project_raw_lines,
     )
 
     # Inspect experience & project bullets for lossless weak-verb fixes and metric prompts

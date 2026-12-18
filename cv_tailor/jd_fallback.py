@@ -41,8 +41,30 @@ _ROLE_HINT_RE = re.compile(
 _NON_TITLE_HEADER_RE = re.compile(
     r"^(?:about\s+(?:us|the\s+role|the\s+company|the\s+team)|job\s+description|overview|"
     r"summary|company\s+overview|who\s+we\s+are|what\s+we\s+do|we\s+are\s+looking|"
+    r"why\s+this\s+role\s+exists|what\s+you(?:'ll|’ll|\s+will)\s+(?:do|work\s+on|build|own|bring)|"
+    r"(?:key\s+)?responsibilities|(?:(?:minimum|basic|required|preferred)\s+)?qualifications?|"
+    r"requirements?|nice[\s-]?to[\s-]?haves?|preferred|logistics|"
     r"join\s+us|equal\s+opportunity|benefits|perks|compensation|salary|location|company)\b",
     re.I,
+)
+_REQ_SENTENCE_RE = re.compile(
+    r"^(?:at\s+least\b|minimum\b|min\.?\s+\d|experience\b|understanding\s+of\b|"
+    r"knowledge\s+of\b|familiarity\s+with\b|proficiency\s+in\b|ability\s+to\b|"
+    r"proven\s+(?:experience|track\s+record|ability)\b|hands[\s-]on\s+experience\b|"
+    r"strong\s+(?:experience|knowledge|skills|understanding|background|communication)\b|"
+    r"must\s+have\b|currently\s+pursuing\b|enrolled\s+in\b)",
+    re.I,
+)
+_PROSE_ROLE_RE = re.compile(
+    r"\b(?i:(?:we\s+are|we['’]?re)\s+(?:currently\s+)?(?:seeking|looking\s+for|hiring|recruiting)|"
+    r"seeking|looking\s+for|hiring|recruiting)\s+"
+    r"(?i:(?:an?|the)\s+)?"
+    r"(?i:(?:(?:experienced|talented|passionate|motivated|driven|curious|skilled|strong)\s+){0,2})"
+    r"(?P<role>(?:[A-Z][A-Za-z0-9/&#+-]*(?:\s+(?:[A-Z0-9][A-Za-z0-9/&#+-]*|(?i:of|in|for|&|and))){0,5}\s+)?"
+    r"(?:Engineering\s+Intern|Engineer|Intern|Developer|Scientist|Architect|Analyst|"
+    r"Manager|Lead|Specialist|Researcher|Designer|Consultant)"
+    r"(?:\s+(?i:of)\s+[A-Z][A-Za-z0-9/&#+-]*(?:\s+(?:[A-Z0-9][A-Za-z0-9/&#+-]*|(?i:&|and))){0,2})?)"
+    r"(?=\s+(?i:to|who|with|for|in|at|on|that|will|skilled|experienced|familiar|proficient|fluent)\b|\s+[-–—|]|[,.;:!?\n)]|$)"
 )
 _HEADER_AT_RE = re.compile(r"^(?P<title>.{3,80}?)\s+(?:at|@)\s+(?P<company>[A-Z][A-Za-z0-9&.,'\- ]{1,60})$")
 _HEADER_SEP_RE = re.compile(r"^(?P<left>.{2,75}?)\s*(?:\||—|–|\s-\s)\s*(?P<right>.{2,75})$")
@@ -452,6 +474,30 @@ def _strip_markup(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def _is_rejected_title_line(text: str) -> bool:
+    s = re.sub(r"\s+", " ", text or "").strip()
+    if not s:
+        return True
+    if _NON_TITLE_HEADER_RE.match(s) or _classify_heading(s) is not None:
+        return True
+    if _REQ_SENTENCE_RE.match(s):
+        return True
+    if s.endswith(".") and len(s.split()) > 6:
+        return True
+    return False
+
+
+def _extract_prose_role(lines: list[str]) -> str:
+    for ln in lines:
+        m = _PROSE_ROLE_RE.search(ln)
+        if not m:
+            continue
+        raw_role = re.sub(r"\s+", " ", m.group("role")).strip(" -–—:!,.")
+        if raw_role and len(raw_role) <= 80 and not _is_rejected_title_line(raw_role):
+            return raw_role
+    return ""
+
+
 def _infer_header_metadata(
     lines: list[str],
     *,
@@ -467,7 +513,9 @@ def _infer_header_metadata(
         if not inferred_title:
             m = _TITLE_LABEL_RE.match(ln)
             if m:
-                inferred_title = m.group(1).strip()
+                cand = m.group(1).strip()
+                if cand and not _is_rejected_title_line(cand):
+                    inferred_title = cand
                 continue
         if not inferred_company:
             m = _COMPANY_LABEL_RE.match(ln)
@@ -481,10 +529,17 @@ def _infer_header_metadata(
                 continue
 
     for ln in top_lines[:5]:
-        if _BULLET_PREFIX_RE.match(ln) or len(ln) > 110:
+        if _BULLET_PREFIX_RE.match(ln):
             continue
         clean_ln = ln.lstrip("# ").strip()
-        if not clean_ln or _NON_TITLE_HEADER_RE.match(clean_ln):
+        if not clean_ln:
+            continue
+        if not inferred_title:
+            prose_title = _extract_prose_role([clean_ln])
+            if prose_title:
+                inferred_title = prose_title
+                continue
+        if len(clean_ln) > 110 or _is_rejected_title_line(clean_ln):
             continue
         if _TITLE_LABEL_RE.match(clean_ln) or _COMPANY_LABEL_RE.match(clean_ln) or _LOCATION_LABEL_RE.match(clean_ln):
             continue
@@ -528,6 +583,9 @@ def _infer_header_metadata(
                     inferred_location = clean_ln
             elif not clean_ln.endswith("."):
                 inferred_company = clean_ln
+
+    if not inferred_title:
+        inferred_title = _extract_prose_role([ln for ln in lines[:20] if ln])
 
     if not inferred_company:
         head_blob = " ".join(top_lines[:8])

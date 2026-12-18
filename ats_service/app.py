@@ -38,6 +38,7 @@ from ats_service.freeai_client import (
     extract_xyz_batch_with_freeai,
     format_xyz_with_freeai,
     is_freeai_enabled,
+    is_rejected_role_line,
     place_skills_with_freeai,
     refine_target_role_with_freeai,
     rewrite_xyz_batch_with_freeai,
@@ -303,15 +304,18 @@ async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSO
 
 def _build_parsed_cv_from_sandbox(res: dict[str, Any], filename: str) -> ParsedCV:
     fmt = res.get("formatting") or {}
-    links = [
-        ParsedLink(
+    links: list[ParsedLink] = []
+    for item in fmt.get("links") or []:
+        if not (isinstance(item, dict) and item.get("url")):
+            continue
+        pl = ParsedLink(
             url=str(item.get("url", "")),
             anchor=str(item.get("anchor", "")),
             visible_as_url=bool(item.get("visible_as_url", True)),
         )
-        for item in (fmt.get("links") or [])
-        if isinstance(item, dict) and item.get("url")
-    ]
+        if item.get("line_text"):
+            setattr(pl, "line_text", str(item.get("line_text", "")))
+        links.append(pl)
     return ParsedCV(
         text=str(res.get("raw_text", "")),
         links=links,
@@ -492,6 +496,10 @@ async def check_full(
 
     cv_data, _cv_warnings = fallback_extract_cv(clean_cv_text, links=parsed.links)
     jd_data = fallback_extract_jd(jd_guard.text, title=title, company=company)
+    role_info = clean_target_role(jd_guard.text, cv_data.headline or "")
+    clean_jd_title = role_info["role"] or jd_data.title or title
+    if clean_jd_title and (not jd_data.title or is_rejected_role_line(jd_data.title)):
+        jd_data.title = clean_jd_title
 
     profiles = load_profiles()
     profile_key = (ats_profile or "generic").strip().lower()
@@ -534,8 +542,9 @@ async def check_full(
     cv_headline = ""
     if isinstance(cv_ast_payload, dict):
         cv_headline = str(((cv_ast_payload.get("ast") or {}).get("header") or {}).get("headline") or "")
-    role_info = clean_target_role(jd_guard.text, cv_headline)
-    clean_jd_title = role_info["role"] or jd_data.title or title
+    if cv_headline and cv_headline != (cv_data.headline or ""):
+        role_info = clean_target_role(jd_guard.text, cv_headline)
+        clean_jd_title = role_info["role"] or jd_data.title or title
     headline_alignment = {
         "aligned": bool(role_info["aligned"]),
         "suggested_headline": role_info["suggested_headline"],

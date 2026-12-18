@@ -750,6 +750,15 @@ class _ATSPDF(FPDF):
         text_w = max(10.0, self.epw - 4.6)
         return self.measure_wrapped_height(text, text_w, self.density.line_h) + self.density.bullet_gap
 
+    def ensure_space(self, needed_h: float) -> None:
+        """Pre-advance page before unbreakable blocks so fpdf2 rollback never drops /URI links."""
+        if (
+            needed_h > 0.0
+            and (self.y + needed_h) > self.page_break_trigger
+            and self.y > (self.t_margin + 1.0)
+        ):
+            self.add_page()
+
     def render_header_row_with_date(
         self,
         left_primary: str,
@@ -984,6 +993,7 @@ def _render_role_entry(
     threshold = pdf.tall_block_threshold()
 
     if (sec_h + head_h + first_two_h) <= threshold:
+        pdf.ensure_space(sec_h + head_h + first_two_h)
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
@@ -997,6 +1007,7 @@ def _render_role_entry(
                 pdf.render_bullet(b, inline_links=inline_links)
         remaining = role.bullets[2:]
     elif (sec_h + head_h + (pdf.estimate_bullet_height(role.bullets[0]) if role.bullets else 0.0)) <= threshold:
+        pdf.ensure_space(sec_h + head_h + (pdf.estimate_bullet_height(role.bullets[0]) if role.bullets else 0.0))
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
@@ -1051,6 +1062,7 @@ def _render_project_entry(
     threshold = pdf.tall_block_threshold()
 
     if (sec_h + head_h + first_two_h) <= threshold:
+        pdf.ensure_space(sec_h + head_h + first_two_h)
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
@@ -1100,6 +1112,7 @@ def _render_education_entry(
     threshold = pdf.tall_block_threshold()
 
     if (sec_h + head_h + first_two_h) <= threshold:
+        pdf.ensure_space(sec_h + head_h + first_two_h)
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
@@ -1141,6 +1154,7 @@ def _render_bullet_section(
     sec_h = pdf.estimate_section_heading_height(is_first_section=is_first_section)
     first_h = pdf.estimate_bullet_height(items[0])
     if (sec_h + first_h) <= pdf.tall_block_threshold():
+        pdf.ensure_space(sec_h + first_h)
         with pdf.unbreakable():
             pdf.render_section_heading(title, is_first_section=is_first_section)
             pdf.render_bullet(items[0], inline_links=inline_links)

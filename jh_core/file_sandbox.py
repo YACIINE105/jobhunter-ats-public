@@ -757,42 +757,64 @@ def _recover_anchor_from_word_geoms(
     return _WS_RE.sub(" ", " ".join(item[2] for item in matched)).strip()
 
 
+def _recover_line_text_from_word_geoms(
+    htop: float,
+    hbottom: float,
+    word_geoms: list[tuple[str, float, float, float, float]],
+) -> str:
+    """Recover same-baseline line text in reading order for a hyperlink rect, capped at 300 chars."""
+    rect_mid_y = (htop + hbottom) / 2.0
+    tol = max(4.0, (hbottom - htop) * 0.65)
+    matched: list[tuple[float, str]] = []
+    for text, wx0, wtop, _wx1, wbottom in word_geoms:
+        word_mid_y = (wtop + wbottom) / 2.0
+        if abs(word_mid_y - rect_mid_y) <= tol:
+            matched.append((wx0, text))
+    if not matched:
+        return ""
+    matched.sort(key=lambda item: item[0])
+    return _clean_link_anchor_text(" ".join(item[1] for item in matched))[:300]
+
+
 def _merge_layout_and_upstream_links(
     upstream_links: list[dict[str, Any]],
     layout_links: list[dict[str, Any]],
     *,
     authoritative_layout: bool = False,
 ) -> list[dict[str, Any]]:
-    """Merge upstream cv.links with layout-recovered hyperlinks by URI and anchor.
+    """Merge upstream cv.links with layout-recovered hyperlinks by URI, anchor, and line_text.
 
     When ``authoritative_layout=True`` (used after successful PDF layout recovery),
-    layout-recovered links are returned verbatim (deduplicated by URI/anchor),
+    layout-recovered links are returned verbatim (deduplicated by URI/anchor/line_text),
     including an empty list when all annotations were rejected or non-URI.
 
     In non-authoritative mode, replaces blank/URI-placeholder anchors and drops
     mid-word partial upstream fragments (e.g. ``loud`` vs recovered ``Cloud``)
-    while retaining distinct labels (e.g. ``PR #3145``, ``GitHub``, ``GitHub Profile``).
+    while retaining distinct labels and line contexts (e.g. ``PR #3145``, ``GitHub``,
+    repeated ``GitHub`` across header and project lines).
     """
     if authoritative_layout:
         deduped: list[dict[str, Any]] = []
-        seen_auth: set[tuple[str, str]] = set()
+        seen_auth: set[tuple[str, str, str]] = set()
         for item in layout_links:
             if not isinstance(item, dict):
                 continue
             url = str(item.get("url") or "").strip()
             anchor = _clean_link_anchor_text(item.get("anchor"))
+            line_text = _clean_link_anchor_text(item.get("line_text"))[:300]
             uri_key = _canonical_uri_key(url)
             if not uri_key:
                 continue
-            pair = (uri_key, anchor)
-            if pair in seen_auth:
+            triple = (uri_key, anchor, line_text)
+            if triple in seen_auth:
                 continue
-            seen_auth.add(pair)
+            seen_auth.add(triple)
             deduped.append(
                 {
                     "url": url,
                     "anchor": anchor,
                     "visible_as_url": bool(item.get("visible_as_url", False)),
+                    "line_text": line_text,
                 }
             )
         return deduped
@@ -801,34 +823,43 @@ def _merge_layout_and_upstream_links(
         return upstream_links
 
     layout_by_uri: dict[str, list[dict[str, Any]]] = {}
-    seen_layout_pairs: set[tuple[str, str]] = set()
+    seen_layout_triples: set[tuple[str, str, str]] = set()
     for item in layout_links:
         url = str(item.get("url") or "").strip()
         anchor = _clean_link_anchor_text(item.get("anchor"))
+        line_text = _clean_link_anchor_text(item.get("line_text"))[:300]
         uri_key = _canonical_uri_key(url)
         if not uri_key:
             continue
-        pair = (uri_key, anchor)
-        if pair in seen_layout_pairs:
+        triple = (uri_key, anchor, line_text)
+        if triple in seen_layout_triples:
             continue
-        seen_layout_pairs.add(pair)
+        seen_layout_triples.add(triple)
         layout_by_uri.setdefault(uri_key, []).append(
             {
                 "url": url,
                 "anchor": anchor,
                 "visible_as_url": bool(item.get("visible_as_url", False)),
+                "line_text": line_text,
             }
         )
 
     merged: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_triples: set[tuple[str, str, str]] = set()
     uris_with_real_anchor: set[str] = set()
 
-    def _emit(url: str, anchor: str, visible_as_url: bool, uri_key: str) -> None:
-        pair = (uri_key, anchor)
-        if pair in seen_pairs:
+    def _emit(
+        url: str,
+        anchor: str,
+        visible_as_url: bool,
+        uri_key: str,
+        line_text: str = "",
+    ) -> None:
+        clean_line_text = _clean_link_anchor_text(line_text)[:300]
+        triple = (uri_key, anchor, clean_line_text)
+        if triple in seen_triples:
             return
-        seen_pairs.add(pair)
+        seen_triples.add(triple)
         if anchor and not _is_blank_or_uri_placeholder(anchor, url):
             uris_with_real_anchor.add(uri_key)
         merged.append(
@@ -836,6 +867,7 @@ def _merge_layout_and_upstream_links(
                 "url": url,
                 "anchor": anchor,
                 "visible_as_url": visible_as_url,
+                "line_text": clean_line_text,
             }
         )
 
@@ -845,18 +877,20 @@ def _merge_layout_and_upstream_links(
         up_url = str(up.get("url") or "").strip()
         raw_anchor = up.get("anchor")
         up_anchor = _clean_link_anchor_text(raw_anchor) if isinstance(raw_anchor, str) else ""
+        up_line_text = _clean_link_anchor_text(up.get("line_text"))[:300]
         up_visible = bool(up.get("visible_as_url", True))
         up_key = _canonical_uri_key(up_url)
         if not up_key:
             # Keep upstream record unchanged if not a canonical external URI
-            raw_pair = (up_url, up_anchor)
-            if up_url and raw_pair not in seen_pairs:
-                seen_pairs.add(raw_pair)
+            raw_triple = (up_url, up_anchor, up_line_text)
+            if up_url and raw_triple not in seen_triples:
+                seen_triples.add(raw_triple)
                 merged.append(
                     {
                         "url": up_url,
                         "anchor": up_anchor,
                         "visible_as_url": up_visible,
+                        "line_text": up_line_text,
                     }
                 )
             continue
@@ -867,27 +901,36 @@ def _merge_layout_and_upstream_links(
         ]
         if _is_blank_or_uri_placeholder(up_anchor, up_url) and real_candidates:
             for cand in real_candidates:
-                _emit(cand["url"], cand["anchor"], False, up_key)
+                _emit(cand["url"], cand["anchor"], False, up_key, cand["line_text"])
             continue
         if up_anchor and real_candidates and any(
             _is_partial_word_fragment(up_anchor, cand["anchor"]) for cand in real_candidates
         ):
             for cand in real_candidates:
-                _emit(cand["url"], cand["anchor"], False, up_key)
+                _emit(cand["url"], cand["anchor"], False, up_key, cand["line_text"])
             continue
 
-        _emit(up_url, up_anchor, up_visible, up_key)
+        matching_line_candidates = [
+            c for c in candidates if c["anchor"] == up_anchor and c["line_text"]
+        ]
+        if not up_line_text and matching_line_candidates:
+            for cand in matching_line_candidates:
+                _emit(cand["url"], cand["anchor"], up_visible, up_key, cand["line_text"])
+            continue
+
+        _emit(up_url, up_anchor, up_visible, up_key, up_line_text)
 
     for item in layout_links:
         url = str(item.get("url") or "").strip()
         anchor = _clean_link_anchor_text(item.get("anchor"))
+        line_text = _clean_link_anchor_text(item.get("line_text"))[:300]
         visible_as_url = bool(item.get("visible_as_url", False))
         uri_key = _canonical_uri_key(url)
         if not uri_key:
             continue
         if _is_blank_or_uri_placeholder(anchor, url) and uri_key in uris_with_real_anchor:
             continue
-        _emit(url, anchor, visible_as_url, uri_key)
+        _emit(url, anchor, visible_as_url, uri_key, line_text)
 
     return merged
 
@@ -986,6 +1029,9 @@ def _extract_pdf_pages_layout(
                         anchor = _recover_anchor_from_word_geoms(
                             hx0, htop, hx1, hbottom, word_geoms
                         )
+                        line_text = _recover_line_text_from_word_geoms(
+                            htop, hbottom, word_geoms
+                        )
                         visible_as_url = (
                             _is_blank_or_uri_placeholder(anchor, uri) if anchor else False
                         )
@@ -994,6 +1040,7 @@ def _extract_pdf_pages_layout(
                                 "url": uri,
                                 "anchor": anchor,
                                 "visible_as_url": visible_as_url,
+                                "line_text": line_text,
                             }
                         )
                     except Exception:
@@ -1068,6 +1115,11 @@ def _parse_cv_file_payload(tmp_path: str, file_type: str) -> dict[str, Any]:
                 "url": link.url,
                 "anchor": link.anchor,
                 "visible_as_url": bool(link.visible_as_url),
+                **(
+                    {"line_text": lt}
+                    if (lt := _clean_link_anchor_text(getattr(link, "line_text", ""))[:300])
+                    else {}
+                ),
             }
             for link in cv.links
         ]

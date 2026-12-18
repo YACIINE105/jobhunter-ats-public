@@ -27,6 +27,7 @@ __all__ = [
     "format_xyz_deterministic",
     "format_xyz_with_freeai",
     "is_freeai_enabled",
+    "is_rejected_role_line",
     "place_skills_deterministic",
     "place_skills_with_freeai",
     "refine_target_role_with_freeai",
@@ -328,6 +329,37 @@ _PURE_FLUFF_SEGMENT_RE = re.compile(
     r"[\s!?.:]*$",
     re.I,
 )
+_SECTION_HEADING_RE = re.compile(
+    r"^(?:why\s+this\s+role\s+exists|what\s+you(?:'ll|’ll|\s+will)\s+(?:do|work\s+on|build|own|bring)|"
+    r"about\s+(?:us|the\s+role|the\s+company|the\s+team)|(?:key\s+)?responsibilities|"
+    r"(?:(?:minimum|basic|required|preferred)\s+)?qualifications?|requirements?|"
+    r"nice[\s-]?to[\s-]?haves?|preferred|bonus(?:\s+points?)?|benefits?(?:\s*(?:&|and)\s*perks)?|"
+    r"perks|logistics|what\s+we\s+offer|compensation|salary|how\s+to\s+apply|interview\s+process|"
+    r"equal\s+opportunity|why\s+join\s+us|who\s+you\s+are|your\s+(?:profile|background|impact)|"
+    r"the\s+role|in\s+this\s+role|role\s+overview|position\s+summary|job\s+description|overview|"
+    r"summary|company\s+overview|who\s+we\s+are|what\s+we\s+do|day[\s-]to[\s-]day|duties)"
+    r"[\s:!?]*$",
+    re.I,
+)
+_REQ_SENTENCE_RE = re.compile(
+    r"^(?:at\s+least\b|minimum\b|min\.?\s+\d|experience\b|understanding\s+of\b|"
+    r"knowledge\s+of\b|familiarity\s+with\b|proficiency\s+in\b|ability\s+to\b|"
+    r"proven\s+(?:experience|track\s+record|ability)\b|hands[\s-]on\s+experience\b|"
+    r"strong\s+(?:experience|knowledge|skills|understanding|background|communication)\b|"
+    r"must\s+have\b|currently\s+pursuing\b|enrolled\s+in\b)",
+    re.I,
+)
+_PROSE_ROLE_RE = re.compile(
+    r"\b(?i:(?:we\s+are|we['’]?re)\s+(?:currently\s+)?(?:seeking|looking\s+for|hiring|recruiting)|"
+    r"seeking|looking\s+for|hiring|recruiting)\s+"
+    r"(?i:(?:an?|the)\s+)?"
+    r"(?i:(?:(?:experienced|talented|passionate|motivated|driven|curious|skilled|strong)\s+){0,2})"
+    r"(?P<role>(?:[A-Z][A-Za-z0-9/&#+-]*(?:\s+(?:[A-Z0-9][A-Za-z0-9/&#+-]*|(?i:of|in|for|&|and))){0,5}\s+)?"
+    r"(?:Engineering\s+Intern|Engineer|Intern|Developer|Scientist|Architect|Analyst|"
+    r"Manager|Lead|Specialist|Researcher|Designer|Consultant)"
+    r"(?:\s+(?i:of)\s+[A-Z][A-Za-z0-9/&#+-]*(?:\s+(?:[A-Z0-9][A-Za-z0-9/&#+-]*|(?i:&|and))){0,2})?)"
+    r"(?=\s+(?i:to|who|with|for|in|at|on|that|will|skilled|experienced|familiar|proficient|fluent)\b|\s+[-–—|]|[,.;:!?\n)]|$)"
+)
 _ROLE_KEYWORD_RE = re.compile(
     r"\b(?:engineer|developer|architect|scientist|analyst|manager|director|lead|principal|staff|"
     r"designer|researcher|specialist|consultant|administrator|coordinator|intern|trainee|"
@@ -419,6 +451,32 @@ def _check_headline_alignment(role: str, cv_headline: str) -> tuple[bool, str]:
     return False, role
 
 
+def is_rejected_role_line(text: str) -> bool:
+    """Return True if a candidate line is a section heading or requirement sentence, not a role title."""
+    cleaned = _WS_RE.sub(" ", re.sub(r"^[#*>\-•·\s]+", "", text or "")).strip()
+    if not cleaned:
+        return True
+    if _PURE_FLUFF_SEGMENT_RE.match(cleaned) or _SECTION_HEADING_RE.match(cleaned):
+        return True
+    if _REQ_SENTENCE_RE.match(cleaned):
+        return True
+    if cleaned.endswith(".") and len(cleaned.split()) > 6:
+        return True
+    return False
+
+
+def _extract_prose_role(lines: list[str]) -> str:
+    """Extract a capitalized role title from prose intro sentences (e.g. 'We are looking for an ...')."""
+    for line in lines:
+        m = _PROSE_ROLE_RE.search(line)
+        if not m:
+            continue
+        raw_role = _WS_RE.sub(" ", m.group("role")).strip(" -–—:!,.")
+        if raw_role and len(raw_role) <= _MAX_ROLE_LEN and not is_rejected_role_line(raw_role):
+            return raw_role
+    return ""
+
+
 def clean_target_role(jd_text: str, cv_headline: str = "") -> dict[str, Any]:
     """Deterministically extract a clean target role and check seniority-agnostic alignment."""
     lines = [ln.strip() for ln in (jd_text or "").splitlines() if ln.strip()]
@@ -429,18 +487,22 @@ def clean_target_role(jd_text: str, cv_headline: str = "") -> dict[str, Any]:
         m = _TITLE_LABEL_RE.match(line)
         if m:
             cand = _clean_role_candidate(m.group(1))
-            if cand:
+            if cand and not is_rejected_role_line(cand):
                 role = cand
                 break
 
-    # Pass 2: inspect top lines for a clean role title
+    # Pass 2: prose-intro role extraction before scanning generic lines
+    if not role:
+        role = _extract_prose_role(lines[:20])
+
+    # Pass 3: inspect top lines for a clean role title
     if not role:
         fallback_cand = ""
         for line in lines[:20]:
-            if _PURE_FLUFF_SEGMENT_RE.match(line):
+            if is_rejected_role_line(line):
                 continue
             cand = _clean_role_candidate(line)
-            if not cand:
+            if not cand or is_rejected_role_line(cand):
                 continue
             if _ROLE_KEYWORD_RE.search(cand):
                 role = cand
