@@ -43,6 +43,208 @@
   let drawerEl = null;
   let triggerEl = null;
   let keydownHandler = null;
+  let stateChangeHandler = null;
+
+  const sessionStore = new WeakMap();
+
+  function dispatchStudioStateChange(checkData, detail) {
+    if (typeof document === "undefined" || typeof CustomEvent !== "function") return;
+    document.dispatchEvent(
+      new CustomEvent("ats-studio-state-change", {
+        bubbles: true,
+        detail: Object.assign({ checkData }, detail || {}),
+      })
+    );
+  }
+
+  function getSession(checkData) {
+    if (!checkData || typeof checkData !== "object") return null;
+    if (sessionStore.has(checkData)) return sessionStore.get(checkData);
+
+    const cvAstBundle = checkData.cv_ast && typeof checkData.cv_ast === "object"
+      ? checkData.cv_ast
+      : {};
+    const baseAst = cvAstBundle.ast && typeof cvAstBundle.ast === "object"
+      ? cvAstBundle.ast
+      : {};
+    const safeFixes = Array.isArray(cvAstBundle.safe_fixes) ? cvAstBundle.safe_fixes : [];
+    const metricPrompts = Array.isArray(cvAstBundle.metric_prompts)
+      ? cvAstBundle.metric_prompts
+      : [];
+    const unclassifiedBlocks = Array.isArray(baseAst.unclassified_blocks)
+      ? baseAst.unclassified_blocks
+      : [];
+
+    const session = {
+      safeFixEnabled: new Map(),
+      metricEdits: new Map(),
+      metricOriginals: new Map(),
+      metricPromptsById: new Map(),
+      skippedPrompts: new Set(),
+      selectedSkills: new Set(),
+      rescueDecisions: new Map(),
+      density: "standard",
+      pageSize: "A4",
+      accentHex: ACCENT_PRESETS[0].hex,
+      cachedBlob: null,
+      cachedVerification: null,
+      version: 0,
+      building: false,
+    };
+
+    for (const fix of safeFixes) {
+      session.safeFixEnabled.set(fix.id, true);
+    }
+    for (const mp of metricPrompts) {
+      const text = String(mp.bullet_text || "");
+      session.metricPromptsById.set(mp.id, mp);
+      session.metricEdits.set(mp.id, text);
+      session.metricOriginals.set(mp.id, text);
+    }
+    for (const blk of unclassifiedBlocks) {
+      const suggested = blk.suggested_section;
+      const defaultDest =
+        suggested === "summary" || suggested === "skills" ? suggested : "additional";
+      session.rescueDecisions.set(blk.id, defaultDest);
+    }
+
+    sessionStore.set(checkData, session);
+    return session;
+  }
+
+  function getMetricPrompt(checkData, id) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return null;
+    return session.metricPromptsById.get(id) || null;
+  }
+
+  function getAllMetricPrompts(checkData) {
+    const session = getSession(checkData);
+    if (!session) return [];
+    return Array.from(session.metricPromptsById.values());
+  }
+
+  function getMetricEdit(checkData, id) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return "";
+    if (session.metricEdits.has(id)) return session.metricEdits.get(id);
+    return session.metricOriginals.get(id) || "";
+  }
+
+  function setMetricEdit(checkData, id, text) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return false;
+    const prompt = session.metricPromptsById.get(id);
+    if (!prompt) return false;
+    const baseAst = checkData?.cv_ast?.ast;
+    if (!hasValidBulletPath(baseAst, prompt.target_path)) return false;
+    const nextText = text === undefined || text === null ? "" : String(text);
+    session.metricEdits.set(id, nextText);
+    session.version += 1;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    dispatchStudioStateChange(checkData, { type: "metric-edit", id, text: nextText });
+    return true;
+  }
+
+  function undoMetricEdit(checkData, id) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return "";
+    if (!session.metricPromptsById.has(id)) return "";
+    const original = session.metricOriginals.has(id) ? session.metricOriginals.get(id) : "";
+    session.metricEdits.set(id, original);
+    session.version += 1;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    dispatchStudioStateChange(checkData, { type: "metric-undo", id, text: original });
+    return original;
+  }
+
+  function skipMetricPrompt(checkData, id, skipped) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return false;
+    if (!session.metricPromptsById.has(id)) return false;
+    const flag = skipped === undefined ? true : Boolean(skipped);
+    if (flag) {
+      session.skippedPrompts.add(id);
+    } else {
+      session.skippedPrompts.delete(id);
+    }
+    session.version += 1;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    dispatchStudioStateChange(checkData, { type: "metric-skip", id, skipped: flag });
+    return flag;
+  }
+
+  function isPromptSkipped(checkData, id) {
+    const session = getSession(checkData);
+    if (!session || id === undefined || id === null) return false;
+    return session.skippedPrompts.has(id);
+  }
+
+  function cleanXyzSegment(val) {
+    if (val === undefined || val === null) return "";
+    return String(val)
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[\s.,;:!?—–-]+$/, "")
+      .trim();
+  }
+
+  function formatXyzBulletDetailed(parts) {
+    const input = parts && typeof parts === "object" ? parts : {};
+    const rawX = input.x === undefined || input.x === null ? "" : String(input.x);
+    const rawY = input.y === undefined || input.y === null ? "" : String(input.y);
+    const rawZ = input.z === undefined || input.z === null ? "" : String(input.z);
+
+    if (PLACEHOLDER_RE.test(rawX)) {
+      return { text: "", error: "Replace placeholder tokens like [XX%] or [TBD] with real text.", field: "x" };
+    }
+    if (PLACEHOLDER_RE.test(rawY)) {
+      return { text: "", error: "Replace placeholder tokens like [XX%] or [TBD] with your real measurement.", field: "y" };
+    }
+    if (PLACEHOLDER_RE.test(rawZ)) {
+      return { text: "", error: "Replace placeholder tokens like [XX%] or [TBD] with your real method.", field: "z" };
+    }
+
+    let x = cleanXyzSegment(rawX);
+    if (!x) {
+      return { text: "", error: "Enter what you achieved (X) before formatting.", field: "x" };
+    }
+
+    const y = cleanXyzSegment(rawY);
+    const z = cleanXyzSegment(rawZ).replace(/^(?:by|using|through|via)\s+/i, "").trim();
+
+    if (y && /^(?:by|as measured by)\b/i.test(y)) {
+      x = x.replace(/\s+(?:by|with|via)$/i, "").trim();
+    }
+
+    let sentence = "";
+    if (y) {
+      if (/^(?:by|as measured by)\b/i.test(y)) {
+        sentence = z ? x + " " + y + ", achieved by " + z : x + " " + y;
+      } else {
+        sentence = z ? x + " (" + y + ") by " + z : x + " — " + y;
+      }
+    } else {
+      sentence = z ? x + " by " + z : x;
+    }
+
+    sentence = sentence.replace(/\bby\s+by\b/gi, "by").replace(/\s+/g, " ").replace(/[\s.]+$/, "");
+    if (!sentence) {
+      return { text: "", error: "Enter what you achieved (X) before formatting.", field: "x" };
+    }
+    return {
+      text: sentence.charAt(0).toUpperCase() + sentence.slice(1) + ".",
+      error: "",
+      field: "",
+    };
+  }
+
+  function formatXyzBullet(parts) {
+    return formatXyzBulletDetailed(parts).text;
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -168,20 +370,30 @@
     };
   }
 
-  function setBulletByPath(ast, targetPath, nextText) {
+  function hasValidBulletPath(ast, targetPath) {
+    if (!ast || typeof ast !== "object") return false;
     const match = BULLET_PATH_RE.exec(String(targetPath || ""));
-    if (!match) return;
+    if (!match) return false;
     const sec = match[1];
     const entryIdx = Number(match[2]);
     const bulletIdx = Number(match[3]);
     const list = ast[sec];
-    if (!Array.isArray(list) || !list[entryIdx]) return;
+    if (!Array.isArray(list) || !list[entryIdx]) return false;
     const bullets = list[entryIdx].bullets;
-    if (!Array.isArray(bullets) || bulletIdx < 0 || bulletIdx >= bullets.length) return;
+    return Array.isArray(bullets) && bulletIdx >= 0 && bulletIdx < bullets.length;
+  }
+
+  function setBulletByPath(ast, targetPath, nextText) {
+    if (!hasValidBulletPath(ast, targetPath)) return false;
+    const match = BULLET_PATH_RE.exec(String(targetPath || ""));
+    const sec = match[1];
+    const entryIdx = Number(match[2]);
+    const bulletIdx = Number(match[3]);
+    const bullets = ast[sec][entryIdx].bullets;
     const cleaned = String(nextText || "").trim();
-    if (cleaned) {
-      bullets[bulletIdx] = cleaned;
-    }
+    if (!cleaned) return false;
+    bullets[bulletIdx] = cleaned;
+    return true;
   }
 
   function closeDrawer() {
@@ -191,6 +403,10 @@
     if (keydownHandler) {
       document.removeEventListener("keydown", keydownHandler);
       keydownHandler = null;
+    }
+    if (stateChangeHandler) {
+      document.removeEventListener("ats-studio-state-change", stateChangeHandler);
+      stateChangeHandler = null;
     }
     if (triggerEl && typeof triggerEl.focus === "function") {
       triggerEl.focus();
@@ -377,32 +593,16 @@
       ? baseAst.unclassified_blocks
       : [];
 
-    const state = {
-      safeFixEnabled: new Map(),
-      metricEdits: new Map(),
-      metricOriginals: new Map(),
-      selectedSkills: new Set(),
-      rescueDecisions: new Map(),
-      density: "standard",
-      pageSize: "A4",
-      accentHex: ACCENT_PRESETS[0].hex,
-      cachedBlob: null,
-      building: false,
-    };
+    const state = getSession(checkData);
+    if (!state) return;
 
-    for (const fix of safeFixes) {
-      state.safeFixEnabled.set(fix.id, true);
+    if (keydownHandler) {
+      document.removeEventListener("keydown", keydownHandler);
+      keydownHandler = null;
     }
-    for (const mp of metricPrompts) {
-      const text = String(mp.bullet_text || "");
-      state.metricEdits.set(mp.id, text);
-      state.metricOriginals.set(mp.id, text);
-    }
-    for (const blk of unclassifiedBlocks) {
-      const suggested = blk.suggested_section;
-      const defaultDest =
-        suggested === "summary" || suggested === "skills" ? suggested : "additional";
-      state.rescueDecisions.set(blk.id, defaultDest);
+    if (stateChangeHandler) {
+      document.removeEventListener("ats-studio-state-change", stateChangeHandler);
+      stateChangeHandler = null;
     }
 
     clearNode(drawerEl);
@@ -452,10 +652,12 @@
     let buildBtn = null;
 
     function invalidateBuildCache() {
-      if (state.cachedBlob) {
-        state.cachedBlob = null;
-        if (downloadBtn) downloadBtn.disabled = true;
-      }
+      state.version += 1;
+      state.cachedBlob = null;
+      state.cachedVerification = null;
+      if (downloadBtn) downloadBtn.disabled = true;
+      clearNode(proofCard);
+      proofCard.hidden = true;
     }
 
     function showError(msg) {
@@ -468,17 +670,19 @@
       errorBanner.hidden = true;
     }
 
-    // 2. Pinned Amber Rescue Tray (Zero-Drop unclassified_blocks[])
+    // 2. Collapsible Amber Rescue Tray (Zero-Drop unclassified_blocks[])
     if (unclassifiedBlocks.length > 0) {
+      const rescueDetails = el("details", "ats-studio-rescue-details");
+      rescueDetails.open = false;
+      const rescueSummary = el(
+        "summary",
+        "ats-studio-rescue-summary",
+        "Unclassified Content Rescue (" + unclassifiedBlocks.length + ") — Click to review"
+      );
+      rescueDetails.appendChild(rescueSummary);
+
       const rescueSection = el("section", "ats-studio-rescue-tray");
       const rescueHead = el("div", "ats-studio-section-head");
-      rescueHead.appendChild(
-        el(
-          "h3",
-          "ats-studio-section-title",
-          "Unclassified Content Rescue (" + unclassifiedBlocks.length + ")"
-        )
-      );
       rescueHead.appendChild(
         el(
           "p",
@@ -524,7 +728,8 @@
         rescueList.appendChild(item);
       }
       rescueSection.appendChild(rescueList);
-      body.appendChild(rescueSection);
+      rescueDetails.appendChild(rescueSection);
+      body.appendChild(rescueDetails);
     }
 
     // 3. 1-Click Safe Auto-Fixes
@@ -548,7 +753,7 @@
       const toggleAllLabel = el("label", "ats-studio-toggle-all");
       const toggleAllCb = el("input", "ats-studio-checkbox");
       toggleAllCb.type = "checkbox";
-      toggleAllCb.checked = true;
+      toggleAllCb.checked = safeFixes.every((f) => state.safeFixEnabled.get(f.id) !== false);
       toggleAllCb.addEventListener("change", () => {
         const checked = toggleAllCb.checked;
         for (const entry of fixCheckboxes) {
@@ -573,7 +778,7 @@
         const row = el("label", "ats-studio-fix-item");
         const cb = el("input", "ats-studio-checkbox");
         cb.type = "checkbox";
-        cb.checked = true;
+        cb.checked = state.safeFixEnabled.get(fix.id) !== false;
         cb.addEventListener("change", () => {
           state.safeFixEnabled.set(fix.id, cb.checked);
           invalidateBuildCache();
@@ -630,23 +835,25 @@
         const textarea = el("textarea", "ats-studio-textarea");
         textarea.id = inputId;
         textarea.rows = 2;
-        textarea.value = state.metricEdits.get(mp.id) || "";
+        textarea.value = getMetricEdit(checkData, mp.id);
 
         const warn = el(
           "p",
           "ats-studio-placeholder-warn",
           "Placeholder token detected (e.g. [XX%] or [TBD]). Enter a real metric or remove it."
         );
-        warn.hidden = true;
+        const initialInvalid = PLACEHOLDER_RE.test(textarea.value);
+        warn.hidden = !initialInvalid;
+        textarea.classList.toggle("is-invalid", initialInvalid);
         placeholderWarnMap.set(mp.id, { textarea, warn });
 
         textarea.addEventListener("input", () => {
           const val = textarea.value;
-          state.metricEdits.set(mp.id, val);
           const hasPlaceholder = PLACEHOLDER_RE.test(val);
           warn.hidden = !hasPlaceholder;
           textarea.classList.toggle("is-invalid", hasPlaceholder);
-          invalidateBuildCache();
+          setMetricEdit(checkData, mp.id, val);
+          if (downloadBtn) downloadBtn.disabled = true;
         });
 
         item.appendChild(lbl);
@@ -680,9 +887,14 @@
     } else {
       const chipWrap = el("div", "ats-studio-skill-chips");
       for (const skill of optInSkills) {
-        const chip = el("button", "ats-studio-skill-chip", "+ " + skill);
+        const isSelected = state.selectedSkills.has(skill);
+        const chip = el(
+          "button",
+          "ats-studio-skill-chip" + (isSelected ? " is-selected" : ""),
+          (isSelected ? "✓ " : "+ ") + skill
+        );
         chip.type = "button";
-        chip.setAttribute("aria-pressed", "false");
+        chip.setAttribute("aria-pressed", isSelected ? "true" : "false");
         chip.addEventListener("click", () => {
           if (state.selectedSkills.has(skill)) {
             state.selectedSkills.delete(skill);
@@ -820,7 +1032,7 @@
 
     downloadBtn = el("button", "pill-btn ats-studio-download-btn", "Download Edited PDF");
     downloadBtn.type = "button";
-    downloadBtn.disabled = true;
+    downloadBtn.disabled = !state.cachedBlob;
 
     function assembleRequestPayload() {
       const ast = sanitizeAstForBuild(baseAst);
@@ -837,8 +1049,10 @@
       for (const mp of metricPrompts) {
         const edited = String(state.metricEdits.get(mp.id) || "").trim();
         const orig = String(state.metricOriginals.get(mp.id) || "").trim();
-        if (edited && edited !== orig && mp.target_path) {
-          setBulletByPath(ast, mp.target_path, edited);
+        if (edited && edited !== orig) {
+          if (!setBulletByPath(ast, mp.target_path, edited)) {
+            throw new Error("Applied edit could not be serialized to a valid CV bullet target.");
+          }
         }
       }
 
@@ -939,11 +1153,15 @@
         }
       }
 
+      const buildVersion = state.version;
       state.building = true;
       buildBtn.disabled = true;
       buildBtn.textContent = "Building & Verifying...";
       downloadBtn.disabled = true;
       state.cachedBlob = null;
+      state.cachedVerification = null;
+      clearNode(proofCard);
+      proofCard.hidden = true;
 
       try {
         const payload = assembleRequestPayload();
@@ -955,6 +1173,10 @@
           },
           body: JSON.stringify(payload),
         });
+
+        if (state.version !== buildVersion) {
+          return;
+        }
 
         if (!res.ok) {
           let errPayload = null;
@@ -969,17 +1191,23 @@
 
         const verification = parseVerificationHeader(res.headers.get("X-ATS-Verification"));
         const pdfBlob = await res.blob();
+        if (state.version !== buildVersion) {
+          return;
+        }
         state.cachedBlob = pdfBlob;
+        state.cachedVerification = verification;
         downloadBtn.disabled = false;
 
         renderProofCard(proofCard, verification, checkData);
         proofCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
       } catch (_netErr) {
-        showError("Network error while building the PDF. Please check your connection and retry.");
+        if (state.version === buildVersion) {
+          showError("Network error while building the PDF. Please check your connection and retry.");
+        }
       } finally {
         state.building = false;
         buildBtn.disabled = false;
-        buildBtn.textContent = "Build & Verify Clean ATS PDF";
+        buildBtn.textContent = "Build & verify";
       }
     });
 
@@ -1006,14 +1234,62 @@
       if (evt.key === "Escape") {
         evt.preventDefault();
         closeDrawer();
+        return;
+      }
+      if (evt.key === "Tab" && drawerEl) {
+        const focusables = Array.from(
+          drawerEl.querySelectorAll(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((node) => node.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (evt.shiftKey && (document.activeElement === first || document.activeElement === drawerEl)) {
+          evt.preventDefault();
+          last.focus();
+        } else if (!evt.shiftKey && document.activeElement === last) {
+          evt.preventDefault();
+          first.focus();
+        }
       }
     };
     document.addEventListener("keydown", keydownHandler);
+    stateChangeHandler = (evt) => {
+      const detail = evt && evt.detail ? evt.detail : null;
+      if (!detail || detail.checkData !== checkData) return;
+      if (!state.cachedBlob) {
+        if (downloadBtn) downloadBtn.disabled = true;
+        clearNode(proofCard);
+        proofCard.hidden = true;
+      }
+      if (detail.id !== undefined && placeholderWarnMap.has(detail.id)) {
+        const refs = placeholderWarnMap.get(detail.id);
+        const currentVal = getMetricEdit(checkData, detail.id);
+        if (refs.textarea.value !== currentVal) {
+          refs.textarea.value = currentVal;
+        }
+        const hasPlaceholder = PLACEHOLDER_RE.test(currentVal);
+        refs.warn.hidden = !hasPlaceholder;
+        refs.textarea.classList.toggle("is-invalid", hasPlaceholder);
+      }
+    };
+    document.addEventListener("ats-studio-state-change", stateChangeHandler);
     drawerEl.focus();
   }
 
   window.AtsFixStudio = {
     open: openStudio,
     close: closeDrawer,
+    getSession,
+    getMetricPrompt,
+    getAllMetricPrompts,
+    getMetricEdit,
+    setMetricEdit,
+    undoMetricEdit,
+    skipMetricPrompt,
+    isPromptSkipped,
+    formatXyzBullet,
+    formatXyzBulletDetailed,
   };
 })();

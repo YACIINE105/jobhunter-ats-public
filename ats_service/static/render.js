@@ -2,6 +2,95 @@
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+const INLINE_PLACEHOLDER_RE =
+  /\[\s*(?:x+%?|n+%?|tbd|metric|insert\s+metric|insert\s+[\w\s]{1,24}|todo|placeholder|number|amount|percentage)\s*\]/i;
+
+let activePreviewStudioCleanup = null;
+
+function cleanupActivePreviewStudioListener() {
+  if (typeof activePreviewStudioCleanup === "function") {
+    const fn = activePreviewStudioCleanup;
+    activePreviewStudioCleanup = null;
+    fn();
+  }
+}
+
+function buildMetricPromptMap(checkData) {
+  const map = new Map();
+  const prompts = Array.isArray(checkData?.cv_ast?.metric_prompts)
+    ? checkData.cv_ast.metric_prompts
+    : [];
+  for (const mp of prompts) {
+    if (mp && mp.id) {
+      map.set(String(mp.id), mp);
+    }
+  }
+  return map;
+}
+
+function getSharedMetricEdit(checkData, promptId, fallbackMap) {
+  if (!promptId) return null;
+  if (window.AtsFixStudio && typeof window.AtsFixStudio.getMetricEdit === "function") {
+    const val = window.AtsFixStudio.getMetricEdit(checkData, promptId);
+    if (typeof val === "string") return val;
+  }
+  return fallbackMap.has(promptId) ? fallbackMap.get(promptId) : null;
+}
+
+function setSharedMetricEdit(checkData, promptId, value, fallbackMap) {
+  if (!promptId) return;
+  if (window.AtsFixStudio && typeof window.AtsFixStudio.setMetricEdit === "function") {
+    window.AtsFixStudio.setMetricEdit(checkData, promptId, value);
+  }
+  if (value === null || value === undefined) {
+    fallbackMap.delete(promptId);
+  } else {
+    fallbackMap.set(promptId, String(value));
+  }
+}
+
+function clearSharedMetricEdit(checkData, promptId, originalText, fallbackMap) {
+  if (!promptId) return;
+  if (window.AtsFixStudio && typeof window.AtsFixStudio.undoMetricEdit === "function") {
+    window.AtsFixStudio.undoMetricEdit(checkData, promptId);
+  } else if (window.AtsFixStudio && typeof window.AtsFixStudio.clearMetricEdit === "function") {
+    window.AtsFixStudio.clearMetricEdit(checkData, promptId);
+  } else if (window.AtsFixStudio && typeof window.AtsFixStudio.setMetricEdit === "function") {
+    window.AtsFixStudio.setMetricEdit(checkData, promptId, originalText);
+  }
+  fallbackMap.delete(promptId);
+}
+
+function formatCandidateOptionLabel(cid, mp, checkData) {
+  const fullText = mp && typeof mp.bullet_text === "string" && mp.bullet_text.trim()
+    ? mp.bullet_text.trim()
+    : String(cid);
+  let sectionLabel = mp && mp.section ? String(mp.section).trim() : "";
+  let roleLabel = mp && mp.role ? String(mp.role).trim() : "";
+
+  const targetPath = mp && typeof mp.target_path === "string" ? mp.target_path : "";
+  const pathMatch = /^(experience|projects)\[(\d+)\]\.bullets\[\d+\]$/i.exec(targetPath);
+  if (pathMatch) {
+    const secKey = pathMatch[1].toLowerCase();
+    const entryIdx = Number(pathMatch[2]);
+    if (!sectionLabel) {
+      sectionLabel = secKey === "experience" ? "Experience" : "Projects";
+    }
+    const astEntries = checkData?.cv_ast?.ast?.[secKey];
+    const entry = Array.isArray(astEntries) ? astEntries[entryIdx] : null;
+    if (entry && !roleLabel) {
+      if (secKey === "experience") {
+        roleLabel = [entry.title, entry.company].filter(Boolean).join(" @ ");
+      } else {
+        roleLabel = [entry.name, entry.role].filter(Boolean).join(" — ");
+      }
+    }
+  }
+
+  const prefix = [sectionLabel, roleLabel].filter(Boolean).join(" · ");
+  return prefix ? `${prefix}: ${fullText}` : fullText;
+}
+
 const LENS_META = [
   { key: "parse", label: "Parseability & Format", weight: "20%" },
   { key: "keyword", label: "Keyword Coverage", weight: "30%" },
@@ -718,12 +807,15 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
   };
 }
 
-function createStudioOpenButton(checkData) {
+function createStudioOpenButton(checkData, onBeforeOpen = null) {
   if (!checkData || !checkData.cv_ast) return null;
   const btn = el("button", "pill-btn pill-btn--dark ats-open-studio-btn", "Fix & Download ATS PDF");
   btn.type = "button";
   btn.id = "ats-open-studio-btn";
   btn.addEventListener("click", () => {
+    if (typeof onBeforeOpen === "function" && onBeforeOpen() === false) {
+      return;
+    }
     if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
       window.AtsFixStudio.open(checkData);
     }
@@ -813,6 +905,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           order: ovIdx,
           item: {
             id,
+            kind: ov.kind || "edit",
             severity,
             badgeText: "Edit",
             badgeTone: severity === "warn" ? "edit" : severity,
@@ -821,6 +914,12 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             section: ov.section || "",
             title: ov.title || ov.label || ov.text || "Edit point",
             suggestion: ov.suggestion || ov.reason || "",
+            originalText:
+              ov.original_bullet_text || ov.bullet_text || ov.text || ov.match_text || "",
+            metricPromptId: ov.metric_prompt_id ? String(ov.metric_prompt_id) : null,
+            metricPromptCandidates: Array.isArray(ov.metric_prompt_candidates)
+              ? ov.metric_prompt_candidates.map((c) => String(c))
+              : [],
           },
         });
       });
@@ -932,6 +1031,11 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             section: hl?.section || line.section || "",
             lineNo: line.line_no,
             matchText: text.slice(start, end),
+            originalBulletText: hl?.original_bullet_text ? String(hl.original_bullet_text) : "",
+            metricPromptId: hl?.metric_prompt_id ? String(hl.metric_prompt_id) : null,
+            metricPromptCandidates: Array.isArray(hl?.metric_prompt_candidates)
+              ? hl.metric_prompt_candidates.map((c) => String(c))
+              : [],
           };
         })
         .filter((hl) => hl.end > hl.start)
@@ -975,6 +1079,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           nextPinNum += 1;
           railItems.push({
             id: hl.id,
+            kind: "edit",
             pinNum: hl.pinNum,
             severity: hl.severity,
             badgeText: "Edit",
@@ -983,6 +1088,11 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             section: hl.section,
             title: hl.title,
             suggestion: hl.suggestion,
+            originalText: hl.originalBulletText || hl.matchText || line.text || "",
+            metricPromptId: hl.metricPromptId || null,
+            metricPromptCandidates: Array.isArray(hl.metricPromptCandidates)
+              ? hl.metricPromptCandidates
+              : [],
           });
         }
       }
@@ -1058,7 +1168,17 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     )
   );
   head.appendChild(titleWrap);
-  const studioBtn = createStudioOpenButton(checkData);
+  let activeInlineEditor = null;
+  const guardBeforeStudioOpen = (localDirtyWarn = null) => {
+    if (activeInlineEditor && activeInlineEditor.isDirty()) {
+      if (localDirtyWarn) localDirtyWarn.hidden = false;
+      activeInlineEditor.showDirtyWarning();
+      return false;
+    }
+    return true;
+  };
+
+  const studioBtn = createStudioOpenButton(checkData, () => guardBeforeStudioOpen());
   if (studioBtn) {
     head.appendChild(studioBtn);
   }
@@ -1322,20 +1442,17 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     }
   }
 
-  for (const item of railItems) {
-    const noteBtn = el("button", `ats-cvp-note ats-cvp-note--${item.badgeTone}`);
-    noteBtn.type = "button";
-    noteBtn.dataset.itemId = item.id;
-    noteBtn.dataset.severity = item.severity;
-    noteBtn.dataset.lineNo = String(item.lineNo ?? "");
+  const metricPromptMap = buildMetricPromptMap(checkData);
+  const localMetricFallback = new Map();
+  const cardSyncCallbacks = [];
 
-    const noteHead = el("span", "ats-cvp-note-head");
-    if (item.pinNum) {
-      noteHead.appendChild(el("span", "ats-cvp-pin-num", String(item.pinNum)));
+  const clearDirtyWarnings = () => {
+    for (const banner of rail.querySelectorAll(".ats-inline-dirty-warn")) {
+      banner.hidden = true;
     }
-    noteHead.appendChild(
-      el("span", `ats-cvp-note-badge ats-cvp-note-badge--${item.badgeTone}`, item.badgeText)
-    );
+  };
+
+  const buildLocText = (item) => {
     const locParts = [];
     if (item.pageNo !== undefined && item.pageNo !== null && item.pageNo !== "") {
       locParts.push(`Page ${item.pageNo}`);
@@ -1344,25 +1461,644 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       locParts.push(`Line ${item.lineNo}`);
     }
     if (item.section) locParts.push(item.section);
-    if (locParts.length > 0) {
-      noteHead.appendChild(el("span", "ats-cvp-note-loc", locParts.join(" · ")));
+    return locParts.join(" · ");
+  };
+
+  for (const item of railItems) {
+    const isEditCard = item.kind === "edit";
+    if (!isEditCard) {
+      const noteBtn = el("button", `ats-cvp-note ats-cvp-note--${item.badgeTone}`);
+      noteBtn.type = "button";
+      noteBtn.dataset.itemId = item.id;
+      noteBtn.dataset.severity = item.severity;
+      noteBtn.dataset.lineNo = String(item.lineNo ?? "");
+
+      const noteHead = el("span", "ats-cvp-note-head");
+      if (item.pinNum) {
+        noteHead.appendChild(el("span", "ats-cvp-pin-num", String(item.pinNum)));
+      }
+      noteHead.appendChild(
+        el("span", `ats-cvp-note-badge ats-cvp-note-badge--${item.badgeTone}`, item.badgeText)
+      );
+      const locText = buildLocText(item);
+      if (locText) {
+        noteHead.appendChild(el("span", "ats-cvp-note-loc", locText));
+      }
+      noteBtn.appendChild(noteHead);
+
+      if (item.title) {
+        noteBtn.appendChild(el("span", "ats-cvp-note-title", item.title));
+      }
+      if (item.suggestion) {
+        noteBtn.appendChild(el("span", "ats-cvp-note-body", item.suggestion));
+      }
+
+      noteBtn.addEventListener("click", () => {
+        activateItem(item.id, { scrollPaper: true, scrollRail: false });
+      });
+
+      rail.appendChild(noteBtn);
+      noteElByItemId.set(item.id, noteBtn);
+      noteEls.push(noteBtn);
+      continue;
     }
-    noteBtn.appendChild(noteHead);
+
+    // Semantic <article> card with inline editor & XYZ Q&A for edit overlays
+    const article = el("article", "ats-cvp-note ats-cvp-note--edit");
+    article.dataset.itemId = item.id;
+    article.dataset.severity = item.severity;
+    article.dataset.lineNo = String(item.lineNo ?? "");
+
+    const candidateIds = Array.isArray(item.metricPromptCandidates)
+      ? item.metricPromptCandidates.filter(Boolean)
+      : [];
+    let selectedPromptId = item.metricPromptId || null;
+    const isAmbiguousCandidates = !item.metricPromptId && candidateIds.length > 0;
+    const hasInlineBinding = Boolean(item.metricPromptId) || candidateIds.length > 0;
+    let isSkipped = false;
+
+    const resolveOriginalText = (pid) => {
+      if (pid && metricPromptMap.has(pid)) {
+        const mp = metricPromptMap.get(pid);
+        if (mp && typeof mp.bullet_text === "string" && mp.bullet_text.trim()) {
+          return mp.bullet_text;
+        }
+      }
+      return item.originalText || item.title || "";
+    };
+
+    const getActivePromptKey = () => selectedPromptId || null;
+
+    const getCurrentEditedText = () => {
+      const key = getActivePromptKey();
+      if (!key) return null;
+      const stored = getSharedMetricEdit(checkData, key, localMetricFallback);
+      if (typeof stored !== "string") return null;
+      const trimmed = stored.trim();
+      const orig = resolveOriginalText(key).trim();
+      if (!trimmed || trimmed === orig) return null;
+      return stored;
+    };
+
+    const navBtn = el("button", "ats-cvp-note-nav");
+    navBtn.type = "button";
+    const noteHead = el("span", "ats-cvp-note-head");
+    if (item.pinNum) {
+      noteHead.appendChild(el("span", "ats-cvp-pin-num", String(item.pinNum)));
+    }
+    const statusPill = el(
+      "span",
+      "ats-cvp-note-badge ats-cvp-note-badge--edit ats-inline-status ats-inline-status--needed",
+      "Edit Needed"
+    );
+    noteHead.appendChild(statusPill);
+    const locText = buildLocText(item);
+    if (locText) {
+      noteHead.appendChild(el("span", "ats-cvp-note-loc", locText));
+    }
+    navBtn.appendChild(noteHead);
 
     if (item.title) {
-      noteBtn.appendChild(el("span", "ats-cvp-note-title", item.title));
+      navBtn.appendChild(el("span", "ats-cvp-note-title", item.title));
     }
     if (item.suggestion) {
-      noteBtn.appendChild(el("span", "ats-cvp-note-body", item.suggestion));
+      navBtn.appendChild(el("span", "ats-cvp-note-body", item.suggestion));
     }
-
-    noteBtn.addEventListener("click", () => {
+    navBtn.addEventListener("click", () => {
       activateItem(item.id, { scrollPaper: true, scrollRail: false });
     });
+    article.appendChild(navBtn);
 
-    rail.appendChild(noteBtn);
-    noteElByItemId.set(item.id, noteBtn);
-    noteEls.push(noteBtn);
+    // Applied replacement preview block
+    const appliedPreview = el("div", "ats-inline-applied-preview");
+    appliedPreview.hidden = true;
+    appliedPreview.appendChild(el("span", "ats-inline-applied-label", "Applied replacement"));
+    const appliedTextEl = el("p", "ats-inline-applied-text");
+    appliedPreview.appendChild(appliedTextEl);
+    article.appendChild(appliedPreview);
+
+    // Dirty-draft warning banner (shown if another card has unsaved changes)
+    const dirtyWarn = el(
+      "div",
+      "ats-inline-dirty-warn",
+      "Apply or discard your current draft first."
+    );
+    dirtyWarn.setAttribute("role", "alert");
+    dirtyWarn.hidden = true;
+    article.appendChild(dirtyWarn);
+
+    // Action strip: Edit (or Edit in Fix Studio fallback), Undo, Skip + Review & build PDF shortcut
+    const actions = el("div", "ats-inline-card-actions");
+    let editBtn = null;
+    if (hasInlineBinding) {
+      editBtn = el("button", "ats-inline-action-btn ats-inline-action-btn--edit", "Edit");
+      editBtn.type = "button";
+      editBtn.setAttribute("aria-expanded", "false");
+      actions.appendChild(editBtn);
+    } else if (checkData && checkData.cv_ast) {
+      const fallbackStudioBtn = el(
+        "button",
+        "ats-inline-action-btn ats-inline-action-btn--edit ats-inline-action-btn--studio-fallback",
+        "Edit in Fix Studio"
+      );
+      fallbackStudioBtn.type = "button";
+      fallbackStudioBtn.addEventListener("click", () => {
+        if (!guardBeforeStudioOpen(dirtyWarn)) return;
+        if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
+          window.AtsFixStudio.open(checkData);
+        }
+      });
+      actions.appendChild(fallbackStudioBtn);
+    }
+    const undoBtn = el("button", "ats-inline-action-btn ats-inline-action-btn--undo", "Undo");
+    undoBtn.type = "button";
+    undoBtn.hidden = true;
+    const skipBtn = el("button", "ats-inline-action-btn ats-inline-action-btn--skip", "Skip");
+    skipBtn.type = "button";
+    const buildShortcutBtn = el(
+      "button",
+      "ats-inline-build-btn",
+      "Review & build PDF"
+    );
+    buildShortcutBtn.type = "button";
+    buildShortcutBtn.hidden = true;
+    buildShortcutBtn.addEventListener("click", () => {
+      if (!guardBeforeStudioOpen(dirtyWarn)) return;
+      if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
+        window.AtsFixStudio.open(checkData);
+      }
+    });
+
+    actions.appendChild(undoBtn);
+    actions.appendChild(skipBtn);
+    actions.appendChild(buildShortcutBtn);
+    article.appendChild(actions);
+
+    const editorHost = el("div", "ats-inline-editor-host");
+    editorHost.hidden = true;
+    article.appendChild(editorHost);
+
+    const syncCardStatus = () => {
+      const key = getActivePromptKey();
+      if (
+        key &&
+        window.AtsFixStudio &&
+        typeof window.AtsFixStudio.isPromptSkipped === "function"
+      ) {
+        isSkipped = Boolean(window.AtsFixStudio.isPromptSkipped(checkData, key));
+      }
+      const editedText = getCurrentEditedText();
+      statusPill.classList.remove(
+        "ats-cvp-note-badge--edit",
+        "ats-inline-status--needed",
+        "ats-inline-status--edited",
+        "ats-inline-status--skipped"
+      );
+      article.classList.remove("is-edited", "is-skipped");
+
+      if (editedText) {
+        statusPill.textContent = "Edited";
+        statusPill.classList.add("ats-inline-status--edited");
+        article.classList.add("is-edited");
+        appliedTextEl.textContent = editedText;
+        appliedPreview.hidden = false;
+        undoBtn.hidden = false;
+        skipBtn.hidden = true;
+        buildShortcutBtn.hidden = !(checkData && checkData.cv_ast);
+        if (editBtn) editBtn.textContent = "Edit";
+        isSkipped = false;
+      } else if (isSkipped) {
+        statusPill.textContent = "Skipped";
+        statusPill.classList.add("ats-inline-status--skipped");
+        article.classList.add("is-skipped");
+        appliedPreview.hidden = true;
+        undoBtn.hidden = true;
+        skipBtn.hidden = false;
+        buildShortcutBtn.hidden = true;
+        skipBtn.textContent = "Unskip";
+      } else {
+        statusPill.textContent = "Edit Needed";
+        statusPill.classList.add("ats-cvp-note-badge--edit", "ats-inline-status--needed");
+        appliedPreview.hidden = true;
+        undoBtn.hidden = true;
+        skipBtn.hidden = false;
+        buildShortcutBtn.hidden = true;
+        skipBtn.textContent = "Skip";
+      }
+    };
+    cardSyncCallbacks.push(syncCardStatus);
+
+    const closeThisEditor = ({ restoreFocus = false } = {}) => {
+      clearNode(editorHost);
+      editorHost.hidden = true;
+      article.classList.remove("is-editing");
+      if (editBtn) editBtn.setAttribute("aria-expanded", "false");
+      clearDirtyWarnings();
+      if (activeInlineEditor && activeInlineEditor.itemId === item.id) {
+        activeInlineEditor = null;
+      }
+      if (restoreFocus && editBtn && typeof editBtn.focus === "function") {
+        editBtn.focus();
+      }
+    };
+
+    const openThisEditor = () => {
+      if (!hasInlineBinding) return;
+      if (activeInlineEditor && activeInlineEditor.itemId === item.id) {
+        const existingTa = editorHost.querySelector(".ats-inline-textarea");
+        if (existingTa && typeof existingTa.focus === "function") existingTa.focus();
+        return;
+      }
+      if (activeInlineEditor) {
+        if (activeInlineEditor.isDirty()) {
+          dirtyWarn.hidden = false;
+          activeInlineEditor.showDirtyWarning();
+          return;
+        }
+        activeInlineEditor.close();
+      }
+
+      clearDirtyWarnings();
+      clearNode(editorHost);
+      editorHost.hidden = false;
+      article.classList.add("is-editing");
+      if (editBtn) editBtn.setAttribute("aria-expanded", "true");
+      activateItem(item.id, { scrollPaper: true, scrollRail: false });
+
+      const editorPanel = el("div", "ats-inline-editor");
+      const initialDraftTargetId = selectedPromptId;
+      let draftTargetId = selectedPromptId;
+
+      // Candidate chooser when backend reports multiple ambiguous metric_prompt_candidates
+      let candidateSelect = null;
+      if (isAmbiguousCandidates) {
+        const selectWrap = el("div", "ats-inline-field");
+        const selectId = `ats-inline-cand-${item.id}`;
+        const selectLbl = el(
+          "label",
+          "ats-inline-field-label",
+          "Choose the exact bullet to edit"
+        );
+        selectLbl.setAttribute("for", selectId);
+        candidateSelect = el("select", "ats-inline-select");
+        candidateSelect.id = selectId;
+        const blankOpt = el("option", null, "Select a bullet...");
+        blankOpt.value = "";
+        candidateSelect.appendChild(blankOpt);
+        for (const cid of candidateIds) {
+          const mp = metricPromptMap.get(cid);
+          const labelText = formatCandidateOptionLabel(cid, mp, checkData);
+          const opt = el("option", null, labelText);
+          opt.value = cid;
+          if (draftTargetId === cid) opt.selected = true;
+          candidateSelect.appendChild(opt);
+        }
+        selectWrap.appendChild(selectLbl);
+        selectWrap.appendChild(candidateSelect);
+        editorPanel.appendChild(selectWrap);
+      }
+
+      // Main bullet textarea
+      const taWrap = el("div", "ats-inline-field");
+      const taId = `ats-inline-ta-${item.id}`;
+      const taLbl = el("label", "ats-inline-field-label", "Replacement bullet");
+      taLbl.setAttribute("for", taId);
+      const textarea = el("textarea", "ats-inline-textarea");
+      textarea.id = taId;
+      textarea.rows = 3;
+
+      const loadInitialValueForKey = (key) => {
+        if (!key) return "";
+        const existing = getSharedMetricEdit(checkData, key, localMetricFallback);
+        if (typeof existing === "string" && existing.trim()) return existing;
+        return resolveOriginalText(key);
+      };
+
+      const initialDraftValue = loadInitialValueForKey(initialDraftTargetId);
+      let currentCandidateBaseValue = initialDraftValue;
+      textarea.value = initialDraftValue;
+
+      const placeholderWarn = el(
+        "p",
+        "ats-inline-placeholder-warn",
+        "Placeholder token detected (e.g. [XX%] or [TBD]). Replace it with a real metric or remove it."
+      );
+      placeholderWarn.setAttribute("role", "alert");
+      placeholderWarn.hidden = true;
+
+      taWrap.appendChild(taLbl);
+      taWrap.appendChild(textarea);
+      taWrap.appendChild(placeholderWarn);
+      editorPanel.appendChild(taWrap);
+
+      // Guide me (XYZ) toggle & 3-input Q&A box
+      const xyzToggleBtn = el("button", "ats-inline-xyz-toggle", "Guide me (XYZ)");
+      xyzToggleBtn.type = "button";
+      xyzToggleBtn.setAttribute("aria-expanded", "false");
+      editorPanel.appendChild(xyzToggleBtn);
+
+      const xyzBox = el("div", "ats-inline-xyz-box");
+      xyzBox.hidden = true;
+
+      const xyzFields = [
+        {
+          key: "x",
+          label: "What did you achieve? (X)",
+          placeholder: "e.g. Reduced checkout drop-off",
+        },
+        {
+          key: "y",
+          label: "What measured result can you cite? (Y — e.g. by 18%, 500 sessions)",
+          placeholder: "e.g. by 18% across 500 weekly sessions",
+        },
+        {
+          key: "z",
+          label: "How did you do it? (Z — tool or method)",
+          placeholder: "e.g. streamlining form validation in React",
+        },
+      ];
+      const xyzInputs = {};
+      const xyzErrors = {};
+      const clearXyzFieldError = (key) => {
+        if (xyzErrors[key]) {
+          xyzErrors[key].textContent = "";
+          xyzErrors[key].hidden = true;
+        }
+        if (xyzInputs[key]) {
+          xyzInputs[key].classList.remove("is-invalid");
+        }
+      };
+      const clearAllXyzErrors = () => {
+        clearXyzFieldError("x");
+        clearXyzFieldError("y");
+        clearXyzFieldError("z");
+      };
+      const setXyzFieldError = (key, message) => {
+        const targetKey = xyzErrors[key] ? key : "x";
+        xyzErrors[targetKey].textContent = message;
+        xyzErrors[targetKey].hidden = false;
+        xyzInputs[targetKey].classList.add("is-invalid");
+      };
+
+      for (const f of xyzFields) {
+        const row = el("div", "ats-inline-xyz-row");
+        const inputId = `ats-inline-xyz-${item.id}-${f.key}`;
+        const lbl = el("label", "ats-inline-field-label", f.label);
+        lbl.setAttribute("for", inputId);
+        const inp = el("input", "ats-inline-xyz-input");
+        inp.type = "text";
+        inp.id = inputId;
+        inp.placeholder = f.placeholder;
+        const errEl = el("p", "ats-inline-xyz-error");
+        errEl.setAttribute("role", "alert");
+        errEl.hidden = true;
+        inp.addEventListener("input", () => {
+          clearDirtyWarnings();
+          clearXyzFieldError(f.key);
+        });
+        xyzInputs[f.key] = inp;
+        xyzErrors[f.key] = errEl;
+        row.appendChild(lbl);
+        row.appendChild(inp);
+        row.appendChild(errEl);
+        xyzBox.appendChild(row);
+      }
+
+      const formatXyzBtn = el("button", "ats-inline-xyz-format-btn", "Format XYZ Draft");
+      formatXyzBtn.type = "button";
+      xyzBox.appendChild(formatXyzBtn);
+      editorPanel.appendChild(xyzBox);
+
+      xyzToggleBtn.addEventListener("click", () => {
+        const nextOpen = xyzBox.hidden;
+        xyzBox.hidden = !nextOpen;
+        xyzToggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        if (nextOpen && xyzInputs.x && typeof xyzInputs.x.focus === "function") {
+          xyzInputs.x.focus();
+        }
+      });
+
+      // Sticky action row: Apply Replacement + Cancel
+      const editorActions = el("div", "ats-inline-editor-actions");
+      const applyBtn = el("button", "ats-inline-apply-btn", "Apply Replacement");
+      applyBtn.type = "button";
+      const cancelBtn = el("button", "ats-inline-cancel-btn", "Cancel");
+      cancelBtn.type = "button";
+      editorActions.appendChild(applyBtn);
+      editorActions.appendChild(cancelBtn);
+      editorPanel.appendChild(editorActions);
+
+      const hasXyzInput = () =>
+        Boolean(
+          xyzInputs.x.value.trim() ||
+            xyzInputs.y.value.trim() ||
+            xyzInputs.z.value.trim()
+        );
+
+      const isDraftDirty = () =>
+        textarea.value !== initialDraftValue ||
+        draftTargetId !== initialDraftTargetId ||
+        hasXyzInput();
+
+      const validateDraft = () => {
+        const val = textarea.value;
+        const hasPlaceholder = INLINE_PLACEHOLDER_RE.test(val);
+        placeholderWarn.hidden = !hasPlaceholder;
+        textarea.classList.toggle("is-invalid", hasPlaceholder);
+        const missingTarget = !draftTargetId;
+        applyBtn.disabled = hasPlaceholder || missingTarget || val.trim().length === 0;
+      };
+
+      textarea.addEventListener("input", () => {
+        clearDirtyWarnings();
+        validateDraft();
+      });
+
+      if (candidateSelect) {
+        candidateSelect.addEventListener("change", () => {
+          if (textarea.value !== currentCandidateBaseValue || hasXyzInput()) {
+            candidateSelect.value = draftTargetId || "";
+            dirtyWarn.hidden = false;
+            if (typeof dirtyWarn.scrollIntoView === "function") {
+              dirtyWarn.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+            return;
+          }
+          draftTargetId = candidateSelect.value || null;
+          currentCandidateBaseValue = loadInitialValueForKey(draftTargetId);
+          textarea.value = currentCandidateBaseValue;
+          clearDirtyWarnings();
+          validateDraft();
+        });
+      }
+
+      formatXyzBtn.addEventListener("click", () => {
+        clearAllXyzErrors();
+        const payload = {
+          x: xyzInputs.x.value,
+          y: xyzInputs.y.value,
+          z: xyzInputs.z.value,
+        };
+        const studio = window.AtsFixStudio;
+        if (studio && typeof studio.formatXyzBulletDetailed === "function") {
+          const res = studio.formatXyzBulletDetailed(payload) || {};
+          const formatted = typeof res.text === "string" ? res.text : typeof res.bullet === "string" ? res.bullet : "";
+          if (formatted) {
+            textarea.value = formatted;
+            clearDirtyWarnings();
+            validateDraft();
+            textarea.focus();
+            return;
+          }
+          let firstBad = null;
+          const fieldErrs = res.fieldErrors || res.errors;
+          if (fieldErrs && typeof fieldErrs === "object") {
+            for (const fk of ["x", "y", "z"]) {
+              if (fieldErrs[fk]) {
+                setXyzFieldError(fk, String(fieldErrs[fk]));
+                if (!firstBad) firstBad = fk;
+              }
+            }
+          } else {
+            const fk = res.field && xyzInputs[res.field] ? res.field : "x";
+            setXyzFieldError(fk, String(res.error || "Complete the achievement field without placeholders."));
+            firstBad = fk;
+          }
+          if (firstBad && xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
+            xyzInputs[firstBad].focus();
+          }
+          return;
+        }
+
+        let firstBad = null;
+        for (const fk of ["x", "y", "z"]) {
+          if (INLINE_PLACEHOLDER_RE.test(payload[fk])) {
+            setXyzFieldError(fk, "Placeholder token detected. Enter a real value or remove it.");
+            if (!firstBad) firstBad = fk;
+          }
+        }
+        if (!payload.x.trim()) {
+          setXyzFieldError("x", "Describe what you achieved (X) before formatting.");
+          if (!firstBad) firstBad = "x";
+        }
+        if (firstBad) {
+          if (xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
+            xyzInputs[firstBad].focus();
+          }
+          return;
+        }
+
+        if (studio && typeof studio.formatXyzBullet === "function") {
+          const formatted = studio.formatXyzBullet(payload);
+          if (formatted) {
+            textarea.value = formatted;
+            clearDirtyWarnings();
+            validateDraft();
+            textarea.focus();
+            return;
+          }
+          setXyzFieldError("x", "Enter a concrete achievement without placeholder tokens.");
+          if (typeof xyzInputs.x.focus === "function") xyzInputs.x.focus();
+          return;
+        }
+
+        setXyzFieldError("x", "XYZ formatter is unavailable. Edit the replacement bullet directly.");
+      });
+
+      applyBtn.addEventListener("click", () => {
+        const key = draftTargetId;
+        const val = textarea.value.trim();
+        if (!key || !val || INLINE_PLACEHOLDER_RE.test(val)) {
+          validateDraft();
+          return;
+        }
+        const saved = setSharedMetricEdit(checkData, key, val, localMetricFallback);
+        if (!saved) {
+          placeholderWarn.textContent = "Unable to map this edit to a valid CV bullet target.";
+          placeholderWarn.hidden = false;
+          return;
+        }
+        selectedPromptId = key;
+        isSkipped = false;
+        if (window.AtsFixStudio && typeof window.AtsFixStudio.skipMetricPrompt === "function") {
+          window.AtsFixStudio.skipMetricPrompt(checkData, key, false);
+        }
+        closeThisEditor({ restoreFocus: true });
+        syncCardStatus();
+      });
+
+      cancelBtn.addEventListener("click", () => {
+        closeThisEditor({ restoreFocus: true });
+      });
+
+      validateDraft();
+      editorHost.appendChild(editorPanel);
+
+      activeInlineEditor = {
+        itemId: item.id,
+        isDirty: isDraftDirty,
+        showDirtyWarning: () => {
+          dirtyWarn.hidden = false;
+          if (typeof dirtyWarn.scrollIntoView === "function") {
+            dirtyWarn.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        },
+        close: () => closeThisEditor({ restoreFocus: false }),
+      };
+
+      if (typeof editorPanel.scrollIntoView === "function") {
+        editorPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+
+      if (candidateSelect && !draftTargetId) {
+        candidateSelect.focus();
+      } else {
+        textarea.focus();
+      }
+    };
+
+    if (editBtn) {
+      editBtn.addEventListener("click", openThisEditor);
+    }
+
+    undoBtn.addEventListener("click", () => {
+      if (activeInlineEditor && activeInlineEditor.isDirty()) {
+        dirtyWarn.hidden = false;
+        activeInlineEditor.showDirtyWarning();
+        return;
+      }
+      const key = getActivePromptKey();
+      if (key) {
+        clearSharedMetricEdit(checkData, key, resolveOriginalText(key), localMetricFallback);
+      }
+      isSkipped = false;
+      if (activeInlineEditor && activeInlineEditor.itemId === item.id) {
+        closeThisEditor({ restoreFocus: false });
+      }
+      syncCardStatus();
+    });
+
+    skipBtn.addEventListener("click", () => {
+      if (activeInlineEditor && activeInlineEditor.isDirty()) {
+        dirtyWarn.hidden = false;
+        activeInlineEditor.showDirtyWarning();
+        return;
+      }
+      if (activeInlineEditor && activeInlineEditor.itemId === item.id) {
+        closeThisEditor({ restoreFocus: false });
+      }
+      isSkipped = !isSkipped;
+      const key = getActivePromptKey();
+      if (key && window.AtsFixStudio && typeof window.AtsFixStudio.skipMetricPrompt === "function") {
+        window.AtsFixStudio.skipMetricPrompt(checkData, key, isSkipped);
+      }
+      syncCardStatus();
+    });
+
+    syncCardStatus();
+    rail.appendChild(article);
+    noteElByItemId.set(item.id, article);
+    noteEls.push(article);
   }
 
   if (matchedCount > 0 && goodHighlights.length > 0) {
@@ -1458,13 +2194,44 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   };
 
   for (const btn of filterBtns) {
-    btn.addEventListener("click", () => applyFilter(btn.dataset.filter));
+    btn.addEventListener("click", () => {
+      if (activeInlineEditor && activeInlineEditor.isDirty()) {
+        activeInlineEditor.showDirtyWarning();
+        return;
+      }
+      if (activeInlineEditor) {
+        activeInlineEditor.close();
+      }
+      applyFilter(btn.dataset.filter);
+    });
+  }
+
+  cleanupActivePreviewStudioListener();
+  if (checkData && typeof document !== "undefined") {
+    let wasConnected = false;
+    const onStudioStateChange = (evt) => {
+      if (card.isConnected) {
+        wasConnected = true;
+      } else if (wasConnected) {
+        cleanupActivePreviewStudioListener();
+        return;
+      }
+      if (!evt || !evt.detail || evt.detail.checkData !== checkData) return;
+      for (const syncFn of cardSyncCallbacks) {
+        syncFn();
+      }
+    };
+    document.addEventListener("ats-studio-state-change", onStudioStateChange);
+    activePreviewStudioCleanup = () => {
+      document.removeEventListener("ats-studio-state-change", onStudioStateChange);
+    };
   }
 
   return card;
 }
 
 export function renderFullResult(container, data) {
+  cleanupActivePreviewStudioListener();
   clearNode(container);
   const mount = el("div", "container ats-results-mount");
 
@@ -1670,6 +2437,7 @@ export function renderJdResult(container, data) {
 }
 
 export function renderCvResult(container, data) {
+  cleanupActivePreviewStudioListener();
   clearNode(container);
   const mount = el("div", "container ats-results-mount");
 

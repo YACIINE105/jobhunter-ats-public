@@ -3105,3 +3105,442 @@ body.ats-studio-open {
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   Path 3A: Inline Card Editor + XYZ Q&A + Collapsible Amber Rescue Tray
+   ========================================================================== */
+
+article.ats-cvp-note {
+  cursor: default;
+  gap: 8px;
+}
+
+article.ats-cvp-note.is-edited {
+  border-left-color: #15803d;
+  background: #f7fdf9;
+}
+
+article.ats-cvp-note.is-skipped {
+  border-left-color: #a1a1aa;
+  opacity: 0.78;
+}
+
+article.ats-cvp-note.is-editing {
+  background: #ffffff;
+  border-color: #111110;
+  box-shadow: 0 6px 18px rgba(17, 17, 16, 0.08);
+}
+
+.ats-cvp-note-nav {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-radius: 8px;
+}
+
+.ats-cvp-note-nav:focus-visible {
+  outline: 3px solid #d9ff00;
+  outline-offset: 2px;
+}
+
+.ats-inline-status--edited {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.ats-inline-status--skipped {
+  background: #e4e4e7;
+  color: #3f3f46;
+}
+
+.ats-inline-applied-preview[hidden],
+.ats-inline-editor[hidden],
+.ats-inline-editor-host[hidden],
+.ats-inline-xyz-box[hidden],
+.ats-inline-card-actions [hidden],
+.ats-inline-build-btn[hidden],
+.ats-inline-undo-btn[hidden],
+.ats-inline-action-btn[hidden],
+.ats-inline-dirty-warn[hidden],
+.ats-inline-placeholder-warn[hidden],
+.ats-inline-xyz-error[hidden] {
+  display: none !important;
+}
+
+.ats-inline-applied-preview {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ats-inline-applied-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #166534;
+}
+
+.ats-inline-applied-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #14532d;
+  overflow-wrap: anywhere;
+}
+
+.ats-inline-dirty-warn {
+  background: #fef3c7;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.ats-inline-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.ats-inline-action-btn,
+.ats-inline-build-btn,
+.ats-inline-xyz-toggle,
+.ats-inline-xyz-format-btn,
+.ats-inline-apply-btn,
+.ats-inline-cancel-btn {
+  appearance: none;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  min-height: 34px;
+  padding: 6px 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ats-inline-action-btn--edit {
+  background: #111110;
+  color: #ffffff;
+  border: 1px solid #111110;
+}
+
+.ats-inline-action-btn--edit:hover {
+  background: #27272a;
+}
+
+article.ats-cvp-note.is-editing .ats-inline-action-btn--edit {
+  background: #f4f4f5;
+  color: #52525b;
+  border-color: #d4d4d8;
+}
+
+article.ats-cvp-note.is-editing .ats-inline-action-btn--edit:hover {
+  background: #e4e4e7;
+  color: #18181b;
+}
+
+.ats-inline-action-btn--undo,
+.ats-inline-action-btn--skip,
+.ats-inline-cancel-btn {
+  background: #ffffff;
+  color: #27272a;
+  border: 1px solid #d4d4d8;
+}
+
+.ats-inline-action-btn--undo:hover,
+.ats-inline-action-btn--skip:hover,
+.ats-inline-cancel-btn:hover {
+  border-color: #111110;
+  color: #111110;
+}
+
+.ats-inline-build-btn {
+  background: #d9ff00;
+  color: #111110;
+  border: 1px solid #111110;
+}
+
+.ats-inline-build-btn:hover {
+  background: #c8ec00;
+}
+
+.ats-inline-editor-host {
+  width: 100%;
+  min-width: 0;
+}
+
+.ats-inline-editor {
+  margin-top: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid #d4d4d8;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ats-inline-field,
+.ats-inline-xyz-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ats-inline-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #27272a;
+  line-height: 1.35;
+}
+
+.ats-inline-textarea,
+.ats-inline-select,
+.ats-inline-xyz-input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #d4d4d8;
+  border-radius: 10px;
+  padding: 9px 11px;
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: #111110;
+  background: #ffffff;
+}
+
+.ats-inline-textarea {
+  resize: vertical;
+  min-height: 76px;
+}
+
+.ats-inline-textarea:focus-visible,
+.ats-inline-select:focus-visible,
+.ats-inline-xyz-input:focus-visible,
+.ats-inline-action-btn:focus-visible,
+.ats-inline-build-btn:focus-visible,
+.ats-inline-xyz-toggle:focus-visible,
+.ats-inline-xyz-format-btn:focus-visible,
+.ats-inline-apply-btn:focus-visible,
+.ats-inline-cancel-btn:focus-visible {
+  outline: 3px solid #d9ff00;
+  outline-offset: 2px;
+  border-color: #111110;
+}
+
+.ats-inline-textarea.is-invalid,
+.ats-inline-xyz-input.is-invalid {
+  border-color: #dc2626;
+  background: #fef2f2;
+}
+
+.ats-inline-placeholder-warn,
+.ats-inline-xyz-error {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #b91c1c;
+}
+
+.ats-inline-xyz-toggle {
+  align-self: flex-start;
+  background: #f4f4f5;
+  color: #18181b;
+  border: 1px solid #d4d4d8;
+}
+
+.ats-inline-xyz-toggle:hover {
+  background: #e4e4e7;
+  border-color: #111110;
+}
+
+.ats-inline-xyz-box {
+  background: #fafaf8;
+  border: 1px solid #e5e5e0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ats-inline-xyz-format-btn {
+  align-self: flex-start;
+  background: #ffffff;
+  color: #111110;
+  border: 1px solid #111110;
+}
+
+.ats-inline-xyz-format-btn:hover {
+  background: #f4f4f5;
+}
+
+.ats-inline-editor-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: #ffffff;
+  padding-top: 8px;
+  border-top: 1px solid #e7e7ec;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ats-inline-apply-btn {
+  background: #111110;
+  color: #ffffff;
+  border: 1px solid #111110;
+  font-weight: 700;
+}
+
+.ats-inline-apply-btn:hover:not(:disabled) {
+  background: #27272a;
+}
+
+.ats-inline-apply-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Collapsible Amber Rescue Tray (<details class="ats-studio-rescue-details">) */
+.ats-studio-rescue-details {
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  border-radius: 16px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ats-studio-rescue-details > summary {
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #92400e;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ats-studio-rescue-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ats-studio-rescue-details > summary::after {
+  content: "+";
+  font-size: 16px;
+  line-height: 1;
+  color: #b45309;
+}
+
+.ats-studio-rescue-details[open] > summary::after {
+  content: "\2212";
+}
+
+.ats-studio-rescue-details > summary:focus-visible {
+  outline: 3px solid #d9ff00;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* Desktop (>= 1440px) */
+@media (min-width: 1440px) {
+  .ats-inline-editor {
+    padding: 14px;
+  }
+}
+
+/* Tablet (<= 960px / 768px) */
+@media (max-width: 960px) {
+  .ats-inline-editor {
+    padding: 12px;
+  }
+  .ats-inline-action-btn,
+  .ats-inline-build-btn,
+  .ats-inline-xyz-toggle,
+  .ats-inline-xyz-format-btn,
+  .ats-inline-apply-btn,
+  .ats-inline-cancel-btn {
+    min-height: 40px;
+  }
+}
+
+/* Phone (<= 640px, including 390px) */
+@media (max-width: 640px) {
+  article.ats-cvp-note,
+  .ats-inline-editor,
+  .ats-inline-xyz-box {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .ats-inline-textarea,
+  .ats-inline-select,
+  .ats-inline-xyz-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .ats-inline-textarea {
+    min-height: 88px;
+  }
+  .ats-inline-action-btn,
+  .ats-inline-build-btn,
+  .ats-inline-xyz-toggle,
+  .ats-inline-xyz-format-btn,
+  .ats-inline-apply-btn,
+  .ats-inline-cancel-btn {
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 14px;
+  }
+  .ats-inline-build-btn {
+    width: 100%;
+  }
+  .ats-inline-editor-actions {
+    position: sticky;
+    bottom: 0;
+    padding: 10px 0 4px;
+    flex-direction: column;
+  }
+  .ats-inline-apply-btn,
+  .ats-inline-cancel-btn {
+    width: 100%;
+  }
+}

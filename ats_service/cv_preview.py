@@ -502,6 +502,7 @@ def _annotate_pages_layout(
                                 "severity": "edit",
                                 "category": "weak_verb",
                                 "title": "Upgrade passive opening",
+                                "source_text": body_text.strip(),
                                 "suggestion": (
                                     "Replace with a direct ownership verb (Built, Led, Designed, Reduced) "
                                     "and state the measurable result."
@@ -583,6 +584,7 @@ def _annotate_pages_layout(
                             "severity": "edit",
                             "category": "unquantified_bullet",
                             "title": "Add measurable impact (Google XYZ)",
+                            "source_text": full_body,
                             "suggestion": (
                                 "Add a concrete metric (%, $, latency, users, or scale) "
                                 "using Google XYZ format."
@@ -985,3 +987,315 @@ def build_cv_preview(
             "matched_count": final_matched_count,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Metric-prompt binding (P3A-WP1)
+# ---------------------------------------------------------------------------
+
+_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_METRIC_BIND_MIN_SCORE = 0.45
+_METRIC_BIND_AMBIGUITY_MARGIN = 0.08
+_METRIC_BIND_EXACT_MIN_CHARS = 24
+_METRIC_BIND_EXACT_MIN_OVERLAP = 0.92
+
+
+def _is_exact_substring_match(source_norm: str, prompt_norm: str) -> bool:
+    if not source_norm or not prompt_norm or source_norm == prompt_norm:
+        return False
+    if len(source_norm) >= _METRIC_BIND_EXACT_MIN_CHARS and source_norm in prompt_norm:
+        return (len(source_norm) / len(prompt_norm)) >= _METRIC_BIND_EXACT_MIN_OVERLAP
+    if len(prompt_norm) >= _METRIC_BIND_EXACT_MIN_CHARS and prompt_norm in source_norm:
+        return (len(prompt_norm) / len(source_norm)) >= _METRIC_BIND_EXACT_MIN_OVERLAP
+    return False
+
+
+def _normalize_for_binding(text: str) -> tuple[str, list[str]]:
+    cleaned = _CID_TOKEN_RE.sub(" ", text or "").strip()
+    bullet_match = _BULLET_RE.match(cleaned)
+    if bullet_match is not None:
+        cleaned = bullet_match.group(2)
+    tokens = _ALNUM_TOKEN_RE.findall(cleaned.lower())
+    return " ".join(tokens), tokens
+
+
+def _prompt_section(mp: dict[str, Any]) -> str:
+    sec = str(mp.get("section") or "").strip().lower()
+    if sec:
+        return sec
+    target_path = str(mp.get("target_path") or "").strip().lower()
+    if target_path:
+        return target_path.split("[", 1)[0].split(".", 1)[0]
+    return ""
+
+
+def _score_bullet_match(
+    source_norm: str,
+    source_tokens: list[str],
+    prompt_norm: str,
+    prompt_tokens: list[str],
+    source_section: str = "",
+    prompt_section: str = "",
+) -> float:
+    if not source_tokens or not prompt_tokens:
+        return 0.0
+
+    if source_norm == prompt_norm:
+        score = 1.0
+    else:
+        sub_score = 0.0
+        if len(source_norm) >= 12 and source_norm in prompt_norm:
+            sub_score = min(0.95, 0.55 + 0.40 * (len(source_norm) / len(prompt_norm)))
+        elif len(prompt_norm) >= 12 and prompt_norm in source_norm:
+            sub_score = min(0.95, 0.55 + 0.40 * (len(prompt_norm) / len(source_norm)))
+
+        set_a = set(source_tokens)
+        set_b = set(prompt_tokens)
+        inter = len(set_a & set_b)
+        if inter == 0:
+            token_score = 0.0
+        else:
+            dice = (2.0 * inter) / (len(set_a) + len(set_b))
+            min_len = min(len(set_a), len(set_b))
+            if min_len >= 4:
+                containment = inter / min_len
+                token_score = 0.5 * dice + 0.5 * containment
+            else:
+                token_score = inter / len(set_a | set_b)
+        score = max(sub_score, token_score)
+
+    if score > 0.0 and source_section and prompt_section and source_section != prompt_section:
+        score = max(0.0, score - 0.08)
+    return score
+
+
+def _overlay_bbox_text(overlay: dict[str, Any], words: list[dict[str, Any]]) -> str:
+    if not words:
+        return ""
+    try:
+        ox0 = float(overlay.get("x0", 0.0)) - 2.0
+        otop = float(overlay.get("top", 0.0)) - 2.0
+        ox1 = float(overlay.get("x1", 0.0)) + 2.0
+        obottom = float(overlay.get("bottom", 0.0)) + 2.0
+    except (TypeError, ValueError):
+        return ""
+    if ox1 <= ox0 or obottom <= otop:
+        return ""
+    matched: list[tuple[float, float, str]] = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        wt = str(w.get("t") or w.get("text") or "").strip()
+        if not wt:
+            continue
+        try:
+            wx0 = float(w.get("x0", 0.0))
+            wx1 = float(w.get("x1", wx0))
+            wtop = float(w.get("top", 0.0))
+            wbottom = float(w.get("bottom", wtop))
+        except (TypeError, ValueError):
+            continue
+        cx = (wx0 + wx1) / 2.0
+        cy = (wtop + wbottom) / 2.0
+        if ox0 <= cx <= ox1 and otop <= cy <= obottom:
+            matched.append((round(wtop / 3.0), wx0, wt))
+    matched.sort(key=lambda item: (item[0], item[1]))
+    return " ".join(t for _, _, t in matched)
+
+
+def _build_line_block_texts(lines: list[dict[str, Any]]) -> dict[int, str]:
+    """Map each line_no to its full bullet-block text (joining wrapped continuations)."""
+    block_texts: dict[int, str] = {}
+    n = len(lines)
+    i = 0
+    while i < n:
+        entry = lines[i]
+        if not isinstance(entry, dict):
+            i += 1
+            continue
+        line_no = entry.get("line_no")
+        text = str(entry.get("text") or "").strip()
+        if entry.get("kind") == "bullet":
+            parts = [text]
+            group_nos: list[int] = [line_no] if isinstance(line_no, int) else []
+            sec = str(entry.get("section") or "")
+            j = i + 1
+            while j < n:
+                nxt = lines[j]
+                if not isinstance(nxt, dict):
+                    break
+                if nxt.get("kind") != "text" or str(nxt.get("section") or "") != sec:
+                    break
+                nxt_text = str(nxt.get("text") or "").strip()
+                if not nxt_text:
+                    break
+                parts.append(nxt_text)
+                nxt_no = nxt.get("line_no")
+                if isinstance(nxt_no, int):
+                    group_nos.append(nxt_no)
+                j += 1
+            full_text = " ".join(parts)
+            for ln_no in group_nos:
+                block_texts[ln_no] = full_text
+            i = j
+        else:
+            if isinstance(line_no, int) and text:
+                block_texts[line_no] = text
+            i += 1
+    return block_texts
+
+
+def _bind_target(
+    target: dict[str, Any],
+    source_text: str,
+    source_section: str,
+    indexed_prompts: list[tuple[str, str, str, list[str], str]],
+) -> None:
+    source_norm, source_tokens = _normalize_for_binding(source_text)
+    if not source_tokens:
+        return
+
+    scored: list[tuple[float, bool, bool, str, str]] = []
+    for mp_id, mp_orig, mp_norm, mp_tokens, mp_sec in indexed_prompts:
+        score = _score_bullet_match(
+            source_norm,
+            source_tokens,
+            mp_norm,
+            mp_tokens,
+            source_section=source_section,
+            prompt_section=mp_sec,
+        )
+        section_conflict = bool(source_section and mp_sec and source_section != mp_sec)
+        is_identical = (source_norm == mp_norm) and not section_conflict
+        is_exact_sub = _is_exact_substring_match(source_norm, mp_norm) and not section_conflict
+        if score >= _METRIC_BIND_MIN_SCORE or is_identical or is_exact_sub:
+            scored.append((score, is_identical, is_exact_sub, mp_id, mp_orig))
+
+    if not scored:
+        return
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    best_score, best_identical, best_exact_sub, best_id, best_orig = scored[0]
+    exact_matches = [item for item in scored if item[1]]
+    close_candidates = [
+        item for item in scored if (best_score - item[0]) < _METRIC_BIND_AMBIGUITY_MARGIN
+    ]
+
+    can_auto_bind = best_identical and len(exact_matches) == 1 and len(close_candidates) == 1
+    if can_auto_bind:
+        target.pop("metric_prompt_candidates", None)
+        target["metric_prompt_id"] = best_id
+        target["original_bullet_text"] = best_orig
+    else:
+        target.pop("metric_prompt_id", None)
+        target.pop("original_bullet_text", None)
+        target["metric_prompt_candidates"] = [mp_id for _, _, _, mp_id, _ in scored]
+
+
+def _is_edit_item(item: dict[str, Any]) -> bool:
+    return item.get("kind") == "edit" or item.get("severity") == "edit"
+
+
+def bind_preview_metric_prompts(
+    cv_preview: dict[str, Any] | None,
+    cv_ast: dict[str, Any] | None,
+) -> None:
+    """Bind edit overlays/lines/notes in ``cv_preview`` to ``cv_ast['metric_prompts']``."""
+    if not isinstance(cv_preview, dict) or not isinstance(cv_ast, dict):
+        return
+    raw_prompts = cv_ast.get("metric_prompts")
+    if not isinstance(raw_prompts, list) or not raw_prompts:
+        return
+
+    indexed_prompts: list[tuple[str, str, str, list[str], str]] = []
+    for mp in raw_prompts:
+        if not isinstance(mp, dict):
+            continue
+        mp_id = str(mp.get("id") or "").strip()
+        mp_orig = str(mp.get("original_text") or mp.get("bullet_text") or "").strip()
+        if not mp_id or not mp_orig:
+            continue
+        mp_norm, mp_tokens = _normalize_for_binding(mp_orig)
+        if not mp_tokens:
+            continue
+        indexed_prompts.append((mp_id, mp_orig, mp_norm, mp_tokens, _prompt_section(mp)))
+
+    if not indexed_prompts:
+        return
+
+    raw_lines = cv_preview.get("lines")
+    lines_list = raw_lines if isinstance(raw_lines, list) else []
+    line_block_texts = _build_line_block_texts(lines_list)
+
+    # 1. Bind pages_layout[*].overlays
+    pages_layout = cv_preview.get("pages_layout")
+    if isinstance(pages_layout, list):
+        for page in pages_layout:
+            if not isinstance(page, dict):
+                continue
+            overlays = page.get("overlays")
+            if not isinstance(overlays, list):
+                continue
+            words = page.get("words") if isinstance(page.get("words"), list) else []
+            for ov in overlays:
+                if not isinstance(ov, dict) or not _is_edit_item(ov):
+                    continue
+                source_text = str(
+                    ov.get("source_text")
+                    or ov.get("bullet_text")
+                    or ov.get("original_bullet_text")
+                    or ov.get("text")
+                    or ""
+                ).strip()
+                if not source_text:
+                    source_text = _overlay_bbox_text(ov, words)
+                if not source_text and isinstance(ov.get("line_no"), int):
+                    source_text = line_block_texts.get(ov["line_no"], "")
+                if not source_text:
+                    continue
+                ov_sec = str(ov.get("section") or "").strip().lower()
+                _bind_target(ov, source_text, ov_sec, indexed_prompts)
+
+    # 2. Bind lines[*].highlights (and edit-kind line entries if present)
+    for entry in lines_list:
+        if not isinstance(entry, dict):
+            continue
+        line_no = entry.get("line_no")
+        line_text = (
+            line_block_texts.get(line_no, "")
+            if isinstance(line_no, int)
+            else str(entry.get("text") or "").strip()
+        )
+        if not line_text:
+            line_text = str(entry.get("text") or "").strip()
+        entry_sec = str(entry.get("section") or "").strip().lower()
+        highlights = entry.get("highlights")
+        if isinstance(highlights, list):
+            for hl in highlights:
+                if not isinstance(hl, dict) or not _is_edit_item(hl):
+                    continue
+                hl_text = str(hl.get("source_text") or hl.get("text") or line_text).strip()
+                if hl_text:
+                    _bind_target(hl, hl_text, entry_sec, indexed_prompts)
+        elif _is_edit_item(entry) and line_text:
+            _bind_target(entry, line_text, entry_sec, indexed_prompts)
+
+    # 3. Bind optional notes[*]
+    raw_notes = cv_preview.get("notes")
+    if isinstance(raw_notes, list):
+        for note in raw_notes:
+            if not isinstance(note, dict) or not _is_edit_item(note):
+                continue
+            note_text = str(
+                note.get("source_text")
+                or note.get("bullet_text")
+                or note.get("original_bullet_text")
+                or note.get("text")
+                or ""
+            ).strip()
+            if not note_text and isinstance(note.get("line_no"), int):
+                note_text = line_block_texts.get(note["line_no"], "")
+            if not note_text:
+                continue
+            note_sec = str(note.get("section") or "").strip().lower()
+            _bind_target(note, note_text, note_sec, indexed_prompts)

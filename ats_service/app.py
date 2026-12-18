@@ -31,7 +31,7 @@ from cv_tailor.parse_cv import ParsedCV, ParsedLink, count_glyph_corruption
 from cv_tailor.textnorm import find_term, load_synonyms, normalize
 from cv_tailor.xyz import fallback_extract_cv
 from ats_service.cv_ast import MAX_PAYLOAD_BYTES, BuildPdfRequest, extract_cv_ast
-from ats_service.cv_preview import build_cv_preview
+from ats_service.cv_preview import bind_preview_metric_prompts, build_cv_preview
 from ats_service.pdf_builder import PdfBuildError, build_and_verify_pdf_sandboxed
 from jh_core.file_sandbox import MAX_UPLOAD_BYTES, SandboxRejectionError, parse_cv_sandboxed
 from jh_core.jobreality import detect_legitimacy_red_flags
@@ -515,6 +515,7 @@ async def check_full(
         )
     except Exception:
         cv_ast_payload = None
+    bind_preview_metric_prompts(cv_preview, cv_ast_payload)
 
     return {
         "overall_score": report.score,
@@ -694,6 +695,7 @@ async def check_cv(
         )
     except Exception:
         cv_ast_payload = None
+    bind_preview_metric_prompts(cv_preview, cv_ast_payload)
 
     return {
         "parsable": True,
