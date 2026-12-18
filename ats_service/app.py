@@ -527,6 +527,7 @@ async def check_full(
             clean_cv_text,
             layout={"pages": pages_layout} if pages_layout else None,
             jd_missing_skills=missing_skills,
+            links=parsed.links,
         )
     except Exception:
         cv_ast_payload = None
@@ -728,6 +729,7 @@ async def check_cv(
             clean_cv_text,
             layout={"pages": pages_layout} if pages_layout else None,
             jd_missing_skills=None,
+            links=parsed.links,
         )
     except Exception:
         cv_ast_payload = None

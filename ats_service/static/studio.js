@@ -9,6 +9,15 @@
   const MAX_SUMMARY_CHARS = 3000;
   const MAX_SKILLS = 80;
   const MAX_ADDITIONAL = 40;
+  const MAX_LINKS = 10;
+  const MAX_INLINE_LINKS = 64;
+  const MAX_INLINE_ANCHOR_CHARS = 240;
+  const MAX_INLINE_URL_CHARS = 500;
+  const CONTROL_AND_BIDI_RE =
+    /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+  const URL_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
+  const MAILBOX_RE = /^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/;
+  const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 
   const PLACEHOLDER_RE =
     /\[\s*(?:x+%?|n+%?|tbd|metric|insert\s+metric|insert\s+[\w\s]{1,24}|todo|placeholder|number|amount|percentage)\s*\]/i;
@@ -78,8 +87,14 @@
       : [];
 
     const rawHeader = baseAst.header && typeof baseAst.header === "object" ? baseAst.header : {};
+    const rawProjects = Array.isArray(baseAst.projects) ? baseAst.projects : [];
     const session = {
       headline: String(rawHeader.headline || ""),
+      links: Array.isArray(rawHeader.links)
+        ? rawHeader.links.map(normalizeSafeUrl).filter(Boolean).slice(0, MAX_LINKS)
+        : [],
+      inlineLinks: normalizeInlineLinks(baseAst.inline_links),
+      projectUrls: rawProjects.map((p) => normalizeSafeUrl(p?.url)),
       suggestedRole: typeof checkData.jd_title === "string" ? checkData.jd_title.trim() : "",
       suggestedHeadline:
         typeof checkData.headline_alignment?.suggested_headline === "string"
@@ -271,6 +286,16 @@
 
     const ast = sanitizeAstForBuild(baseAst);
     ast.header.headline = String(state.headline || "").trim();
+    if (ast.header.links.length === 0 && Array.isArray(state.links) && state.links.length > 0) {
+      ast.header.links = state.links.slice();
+    }
+    if (Array.isArray(state.projectUrls)) {
+      for (let i = 0; i < ast.projects.length; i += 1) {
+        if (!ast.projects[i].url && state.projectUrls[i]) {
+          ast.projects[i].url = state.projectUrls[i];
+        }
+      }
+    }
 
     // Apply checked weak_verb safe fixes first
     for (const fix of safeFixes) {
@@ -350,6 +375,16 @@
         ast.additional.push(text.slice(0, 500));
       }
     }
+
+    // Preserve validated inline_links (restoring from snapshot if dropped),
+    // then keep only entries that uniquely match the final edited/rescued AST text.
+    const candidateInlineLinks =
+      Array.isArray(ast.inline_links) && ast.inline_links.length > 0
+        ? ast.inline_links
+        : Array.isArray(state.inlineLinks)
+          ? state.inlineLinks
+          : [];
+    ast.inline_links = filterInlineLinksForAst(candidateInlineLinks, ast);
 
     const payload = {
       ast,
@@ -616,6 +651,368 @@
     return null;
   }
 
+  function normalizeSafeUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_INLINE_URL_CHARS) return "";
+    if (URL_CONTROL_RE.test(trimmed) || /\s/.test(trimmed)) return "";
+    try {
+      const parsed = new URL(trimmed);
+      const proto = (parsed.protocol || "").toLowerCase();
+      if (proto === "http:" || proto === "https:") {
+        const host = parsed.hostname || "";
+        if (!host || /\s/.test(host) || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+          return "";
+        }
+        return trimmed;
+      }
+      if (proto === "mailto:") {
+        if (parsed.host || parsed.hostname) return "";
+        const mailbox = String(parsed.pathname || "").trim();
+        return mailbox && MAILBOX_RE.test(mailbox) ? trimmed : "";
+      }
+      return "";
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function normalizeInlineLinks(rawLinks) {
+    if (!Array.isArray(rawLinks)) return [];
+    const ordered = [];
+    const seenByAnchor = new Map();
+    const conflicted = new Set();
+    for (const item of rawLinks) {
+      if (!item || typeof item !== "object") continue;
+      if (typeof item.anchor !== "string" || typeof item.url !== "string") continue;
+      const anchor = item.anchor
+        .replace(CONTROL_AND_BIDI_RE, "")
+        .replace(/[\r\n\t]+/g, " ")
+        .trim();
+      const url = normalizeSafeUrl(item.url);
+      if (!anchor || anchor.length > MAX_INLINE_ANCHOR_CHARS) continue;
+      if (!url || url.length > MAX_INLINE_URL_CHARS) continue;
+      if (conflicted.has(anchor)) continue;
+      if (seenByAnchor.has(anchor)) {
+        if (seenByAnchor.get(anchor) !== url) {
+          conflicted.add(anchor);
+          for (let i = ordered.length - 1; i >= 0; i -= 1) {
+            if (ordered[i].anchor === anchor) ordered.splice(i, 1);
+          }
+        }
+        continue;
+      }
+      seenByAnchor.set(anchor, url);
+      ordered.push({ anchor, url });
+    }
+    return ordered.slice(0, MAX_INLINE_LINKS);
+  }
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function buildAnchorRegex(anchor) {
+    const tokens = anchor.split(/\s+/).filter(Boolean).map(escapeRegExp);
+    if (tokens.length === 0) return null;
+    return new RegExp(tokens.join("\\s+"), "g");
+  }
+
+  function collectRenderedBodyTexts(ast) {
+    const texts = [];
+    if (!ast || typeof ast !== "object") return texts;
+
+    if (typeof ast.summary === "string" && ast.summary.trim()) {
+      for (const line of ast.summary.split(/\r?\n/)) {
+        const t = line.trim();
+        if (t) texts.push(t);
+      }
+    }
+
+    if (Array.isArray(ast.experience)) {
+      for (const r of ast.experience) {
+        if (!r || typeof r !== "object") continue;
+        const primary = r.title || r.company || "Role";
+        if (primary) texts.push(String(primary));
+        const subParts = [];
+        if (r.title && r.company) subParts.push(String(r.company));
+        if (r.location) subParts.push(String(r.location));
+        if (subParts.length > 0) texts.push(subParts.join(" — "));
+        if (Array.isArray(r.bullets)) {
+          for (const b of r.bullets) {
+            if (b) texts.push(String(b));
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(ast.projects)) {
+      for (const p of ast.projects) {
+        if (!p || typeof p !== "object") continue;
+        const safeProjUrl = normalizeSafeUrl(p.url);
+        if (!safeProjUrl) {
+          const primary = p.name || p.role || "Project";
+          if (primary) texts.push(String(primary));
+        }
+        const subParts = [];
+        if (p.role && p.name) subParts.push(String(p.role));
+        if (Array.isArray(p.tech_stack) && p.tech_stack.length > 0) {
+          subParts.push("Tech: " + p.tech_stack.join(", "));
+        }
+        if (safeProjUrl) {
+          subParts.push(safeProjUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "") || safeProjUrl);
+        }
+        if (subParts.length > 0) texts.push(subParts.join(" | "));
+        if (Array.isArray(p.bullets)) {
+          for (const b of p.bullets) {
+            if (b) texts.push(String(b));
+          }
+        }
+      }
+    }
+
+    const validGroups = Array.isArray(ast.skill_groups)
+      ? ast.skill_groups.filter((g) => g && g.category && Array.isArray(g.items) && g.items.length > 0)
+      : [];
+    if (validGroups.length > 0) {
+      for (const g of validGroups) {
+        texts.push(String(g.category) + ": " + g.items.join(", "));
+      }
+    } else if (Array.isArray(ast.skills) && ast.skills.length > 0) {
+      texts.push(ast.skills.join(", "));
+    }
+
+    if (Array.isArray(ast.education)) {
+      for (const e of ast.education) {
+        if (!e || typeof e !== "object") continue;
+        const primary = e.degree || e.institution || "Education";
+        if (primary) texts.push(String(primary));
+        const subParts = [];
+        if (e.degree && e.institution) subParts.push(String(e.institution));
+        if (e.location) subParts.push(String(e.location));
+        if (subParts.length > 0) texts.push(subParts.join(" — "));
+        if (Array.isArray(e.details)) {
+          for (const d of e.details) {
+            if (d) texts.push(String(d));
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(ast.certifications)) {
+      for (const c of ast.certifications) {
+        if (c) texts.push(String(c));
+      }
+    }
+    if (Array.isArray(ast.additional)) {
+      for (const a of ast.additional) {
+        if (a) texts.push(String(a));
+      }
+    }
+    if (Array.isArray(ast.unclassified_blocks)) {
+      for (const blk of ast.unclassified_blocks) {
+        const t = String(blk?.text || "").trim();
+        if (t) texts.push(t);
+      }
+    }
+    return texts;
+  }
+
+  function filterInlineLinksForAst(rawLinks, ast) {
+    const normalized = normalizeInlineLinks(rawLinks);
+    if (normalized.length === 0) return [];
+    const texts = collectRenderedBodyTexts(ast);
+    if (texts.length === 0) return [];
+
+    const claimed = texts.map(() => []);
+    const ranked = normalized.map((entry, idx) => ({ entry, idx }));
+    ranked.sort((a, b) => {
+      if (b.entry.anchor.length !== a.entry.anchor.length) {
+        return b.entry.anchor.length - a.entry.anchor.length;
+      }
+      return a.idx - b.idx;
+    });
+
+    const kept = [];
+    for (const item of ranked) {
+      const re = buildAnchorRegex(item.entry.anchor);
+      if (!re) continue;
+      let hitTextIdx = -1;
+      let hitStart = -1;
+      let hitEnd = -1;
+      let matchCount = 0;
+
+      for (let ti = 0; ti < texts.length && matchCount <= 1; ti += 1) {
+        const text = texts[ti];
+        const occupied = claimed[ti];
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          const start = m.index;
+          const end = start + m[0].length;
+          if (m[0].length === 0) {
+            re.lastIndex += 1;
+            continue;
+          }
+          const prevOk = start === 0 || !WORD_CHAR_RE.test(text[start - 1]);
+          const nextOk = end === text.length || !WORD_CHAR_RE.test(text[end]);
+          if (!prevOk || !nextOk) continue;
+          let overlaps = false;
+          for (let oi = 0; oi < occupied.length; oi += 1) {
+            if (start < occupied[oi][1] && end > occupied[oi][0]) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) continue;
+          matchCount += 1;
+          if (matchCount === 1) {
+            hitTextIdx = ti;
+            hitStart = start;
+            hitEnd = end;
+          } else {
+            break;
+          }
+        }
+      }
+
+      if (matchCount === 1 && hitTextIdx >= 0) {
+        claimed[hitTextIdx].push([hitStart, hitEnd]);
+        kept.push(item);
+      }
+    }
+
+    kept.sort((a, b) => a.idx - b.idx);
+    return kept.map((item) => item.entry).slice(0, MAX_INLINE_LINKS);
+  }
+
+  function createSafeAnchor(rawUrl, className, text) {
+    const safeUrl = normalizeSafeUrl(rawUrl);
+    if (!safeUrl) {
+      return el("span", className, text !== undefined && text !== null ? String(text) : "");
+    }
+    const anchor = el("a", className, text !== undefined && text !== null ? String(text) : safeUrl);
+    anchor.href = safeUrl;
+    if (/^https?:/i.test(safeUrl)) {
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+    }
+    return anchor;
+  }
+
+  function getPreservedLinksSummary(checkData) {
+    const session = getSession(checkData);
+    const fallbackHeader = session && Array.isArray(session.links) ? session.links : [];
+    const fallbackProjectUrls =
+      session && Array.isArray(session.projectUrls) ? session.projectUrls : [];
+    const fallbackInline =
+      session && Array.isArray(session.inlineLinks) ? session.inlineLinks : [];
+    let finalAst = null;
+    try {
+      finalAst = assembleBuildPayload(checkData).ast;
+    } catch (_err) {
+      const baseAst = checkData?.cv_ast?.ast || {};
+      finalAst = sanitizeAstForBuild(baseAst);
+      if (finalAst.header.links.length === 0 && fallbackHeader.length > 0) {
+        finalAst.header.links = fallbackHeader.slice();
+      }
+      for (let i = 0; i < finalAst.projects.length; i += 1) {
+        if (!finalAst.projects[i].url && fallbackProjectUrls[i]) {
+          finalAst.projects[i].url = fallbackProjectUrls[i];
+        }
+      }
+      const candidateInline =
+        finalAst.inline_links.length > 0 ? finalAst.inline_links : fallbackInline;
+      finalAst.inline_links = filterInlineLinksForAst(candidateInline, finalAst);
+    }
+
+    const headerLinks = Array.isArray(finalAst.header?.links) ? finalAst.header.links : [];
+    const projectLinks = [];
+    const projects = Array.isArray(finalAst.projects) ? finalAst.projects : [];
+    for (let i = 0; i < projects.length; i += 1) {
+      const proj = projects[i];
+      if (proj && proj.url) {
+        projectLinks.push({
+          label: proj.name || "Project " + (i + 1),
+          url: proj.url,
+        });
+      }
+    }
+    const inlineLinks = Array.isArray(finalAst.inline_links) ? finalAst.inline_links : [];
+    return {
+      header: finalAst.header || {},
+      headerLinks,
+      projectLinks,
+      inlineLinks,
+      totalCount: headerLinks.length + projectLinks.length + inlineLinks.length,
+    };
+  }
+
+  function renderPreservedLinksSection(linksSection, checkData) {
+    clearNode(linksSection);
+    const summary = getPreservedLinksSummary(checkData);
+    const totalPreservedLinks = summary.totalCount;
+    const contactSummaryParts = [
+      summary.header.email,
+      summary.header.phone,
+      summary.header.location,
+    ]
+      .map((v) => String(v || "").trim())
+      .filter(Boolean);
+
+    const linksHead = el("div", "ats-studio-section-head");
+    linksHead.appendChild(
+      el("h3", "ats-studio-section-title", "Contact & Preserved Links (" + totalPreservedLinks + ")")
+    );
+    linksHead.appendChild(
+      el(
+        "p",
+        "ats-studio-section-desc",
+        "Embedded and inline links from your uploaded CV are preserved in the rebuilt ATS PDF."
+      )
+    );
+    linksSection.appendChild(linksHead);
+
+    if (contactSummaryParts.length > 0) {
+      linksSection.appendChild(el("p", "ats-studio-fix-diff", contactSummaryParts.join(" · ")));
+    }
+
+    if (totalPreservedLinks === 0) {
+      linksSection.appendChild(
+        el("p", "ats-studio-empty", "No embedded or inline links detected in your uploaded CV.")
+      );
+      return summary;
+    }
+
+    const linksList = el("div", "ats-studio-fix-list");
+    for (const linkUrl of summary.headerLinks) {
+      const row = el("div", "ats-studio-fix-item");
+      const copy = el("div", "ats-studio-fix-copy");
+      copy.appendChild(el("span", "ats-studio-fix-reason", "Header link"));
+      copy.appendChild(createSafeAnchor(linkUrl, "ats-studio-fix-diff", linkUrl));
+      row.appendChild(copy);
+      linksList.appendChild(row);
+    }
+    for (const projLink of summary.projectLinks) {
+      const row = el("div", "ats-studio-fix-item");
+      const copy = el("div", "ats-studio-fix-copy");
+      copy.appendChild(el("span", "ats-studio-fix-reason", "Project: " + projLink.label));
+      copy.appendChild(createSafeAnchor(projLink.url, "ats-studio-fix-diff", projLink.url));
+      row.appendChild(copy);
+      linksList.appendChild(row);
+    }
+    for (const inlineLink of summary.inlineLinks) {
+      const row = el("div", "ats-studio-fix-item");
+      const copy = el("div", "ats-studio-fix-copy");
+      copy.appendChild(el("span", "ats-studio-fix-reason", "Inline: " + inlineLink.anchor));
+      copy.appendChild(createSafeAnchor(inlineLink.url, "ats-studio-fix-diff", inlineLink.url));
+      row.appendChild(copy);
+      linksList.appendChild(row);
+    }
+    linksSection.appendChild(linksList);
+    return summary;
+  }
+
   function sanitizeAstForBuild(rawAst) {
     const src = rawAst && typeof rawAst === "object" ? rawAst : {};
     const rawHeader = src.header && typeof src.header === "object" ? src.header : {};
@@ -626,7 +1023,7 @@
       phone: String(rawHeader.phone || ""),
       location: String(rawHeader.location || ""),
       links: Array.isArray(rawHeader.links)
-        ? rawHeader.links.map((x) => String(x || "").trim()).filter(Boolean)
+        ? rawHeader.links.map(normalizeSafeUrl).filter(Boolean).slice(0, MAX_LINKS)
         : [],
     };
 
@@ -647,7 +1044,7 @@
           name: String(p?.name || ""),
           role: String(p?.role || ""),
           dates: String(p?.dates || ""),
-          url: String(p?.url || ""),
+          url: normalizeSafeUrl(p?.url),
           tech_stack: Array.isArray(p?.tech_stack)
             ? p.tech_stack.map((t) => String(t || "").trim()).filter(Boolean)
             : [],
@@ -694,6 +1091,7 @@
       additional: Array.isArray(src.additional)
         ? src.additional.map((a) => String(a || "").trim()).filter(Boolean)
         : [],
+      inline_links: normalizeInlineLinks(src.inline_links),
       unclassified_blocks: [],
     };
   }
@@ -1201,6 +1599,14 @@
       headlineSection.appendChild(roleStatus);
     }
     body.appendChild(headlineSection);
+
+    // 2.6 Contact & Preserved Links (derived from final filtered build payload)
+    const linksSection = el("section", "ats-studio-section");
+    const refreshPreservedLinks = () => {
+      renderPreservedLinksSection(linksSection, checkData);
+    };
+    refreshPreservedLinks();
+    body.appendChild(linksSection);
 
     // 3. 1-Click Safe Auto-Fixes
     const fixesSection = el("section", "ats-studio-section");
@@ -1833,6 +2239,13 @@
         clearNode(proofCard);
         proofCard.hidden = true;
       }
+      if (
+        detail.type === "metric-edit" ||
+        detail.type === "metric-undo" ||
+        detail.type === "cache-invalidated"
+      ) {
+        refreshPreservedLinks();
+      }
       if (detail.id !== undefined && placeholderWarnMap.has(detail.id)) {
         const refs = placeholderWarnMap.get(detail.id);
         const currentVal = getMetricEdit(checkData, detail.id);
@@ -1863,6 +2276,10 @@
     getAppliedSkillPlacements,
     getAppliedSummaryCounts,
     buildAndRefreshPreview,
+    assembleBuildPayload,
+    getPreservedLinksSummary,
+    renderPreservedLinksSection,
+    sanitizeAstForBuild,
     downloadCachedPdf,
     formatXyzBullet,
     formatXyzBulletDetailed,

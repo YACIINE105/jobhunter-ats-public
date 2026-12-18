@@ -3742,7 +3742,11 @@ export function renderCvResult(container, data) {
     )
   );
   const contact = data?.diagnostics?.contact_fields || {};
-  const contactScore = (contact.email ? 50 : 0) + (contact.phone ? 30 : 0) + ((contact.links_count || 0) > 0 ? 20 : 0);
+  const astLinksCount = Array.isArray(data?.cv_ast?.ast?.header?.links)
+    ? data.cv_ast.ast.header.links.length
+    : 0;
+  const linksCount = Math.max(Number(contact.links_count) || 0, astLinksCount);
+  const contactScore = (contact.email ? 50 : 0) + (contact.phone ? 30 : 0) + (linksCount > 0 ? 20 : 0);
   summaryCol.appendChild(createLensBar("Contact & Profile Links", "Header", contactScore));
   scoreGrid.appendChild(summaryCol);
   topCard.appendChild(scoreGrid);

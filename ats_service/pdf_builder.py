@@ -249,16 +249,292 @@ def _display_link_label(url: str) -> str:
     return clean or url.strip()
 
 
+_MAX_INLINE_LINKS = 64
+_MAX_INLINE_ANCHOR_CHARS = 240
+_MAX_INLINE_URL_CHARS = 500
+_INLINE_CONTROL_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MAILBOX_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
+
+
 def _is_safe_clickable_url(url: str) -> bool:
-    if not url:
+    if not isinstance(url, str):
         return False
-    parsed = urlparse(url.strip())
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > _MAX_INLINE_URL_CHARS:
+        return False
+    if _URL_CONTROL_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+        return False
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return False
     scheme = (parsed.scheme or "").lower()
     if scheme in {"http", "https"}:
-        return bool(parsed.netloc)
+        hostname = parsed.hostname
+        if not hostname or any(ch.isspace() for ch in hostname):
+            return False
+        if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+            return False
+        return True
     if scheme == "mailto":
-        return bool(parsed.path)
+        if parsed.netloc:
+            return False
+        mailbox = (parsed.path or "").strip()
+        return bool(mailbox and _MAILBOX_RE.match(mailbox))
     return False
+
+
+def _normalize_inline_links(raw_links: Any) -> list[tuple[str, str]]:
+    """Validate and deduplicate (anchor, url) pairs from dicts or InlineLink models."""
+    if not raw_links or not isinstance(raw_links, (list, tuple)):
+        return []
+    ordered: list[tuple[str, str]] = []
+    seen_url_by_anchor: dict[str, str] = {}
+    conflicted_anchors: set[str] = set()
+    for item in raw_links:
+        if isinstance(item, dict):
+            raw_anchor = item.get("anchor")
+            raw_url = item.get("url")
+        else:
+            raw_anchor = getattr(item, "anchor", None)
+            raw_url = getattr(item, "url", None)
+        if not isinstance(raw_anchor, str) or not isinstance(raw_url, str):
+            continue
+        anchor = _INLINE_CONTROL_BIDI_RE.sub("", raw_anchor)
+        anchor = re.sub(r"[\r\n\t]+", " ", anchor).strip()
+        url = raw_url.strip()
+        if not anchor or len(anchor) > _MAX_INLINE_ANCHOR_CHARS:
+            continue
+        if not _is_safe_clickable_url(url):
+            continue
+        if anchor in conflicted_anchors:
+            continue
+        prev = seen_url_by_anchor.get(anchor)
+        if prev is not None:
+            if prev != url:
+                conflicted_anchors.add(anchor)
+                ordered = [(a, u) for a, u in ordered if a != anchor]
+            continue
+        seen_url_by_anchor[anchor] = url
+        ordered.append((anchor, url))
+    return ordered[:_MAX_INLINE_LINKS]
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _build_anchor_pattern(anchor: str) -> re.Pattern[str] | None:
+    tokens = [re.escape(tok) for tok in anchor.split() if tok]
+    if not tokens:
+        return None
+    return re.compile(r"\s+".join(tokens))
+
+
+def _find_unclaimed_whole_token_matches(
+    text: str,
+    pattern: re.Pattern[str],
+    occupied: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    matches: list[tuple[int, int]] = []
+    text_len = len(text)
+    for m in pattern.finditer(text):
+        start, end = m.span()
+        if start == end:
+            continue
+        if start > 0 and _is_word_char(text[start - 1]):
+            continue
+        if end < text_len and _is_word_char(text[end]):
+            continue
+        if any(start < occ_end and end > occ_start for occ_start, occ_end in occupied):
+            continue
+        matches.append((start, end))
+    return matches
+
+
+def _resolve_inline_spans(
+    text: str,
+    inline_links: list[tuple[str, str]] | None,
+) -> list[tuple[int, int, str]]:
+    """Return sorted non-overlapping (start, end, url) spans matching ``text`` uniquely."""
+    if not text or not inline_links:
+        return []
+    ranked = sorted(
+        enumerate(inline_links),
+        key=lambda item: (-len(item[1][0]), item[0]),
+    )
+    occupied: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, str]] = []
+    for _idx, (anchor, url) in ranked:
+        if not anchor or not _is_safe_clickable_url(url):
+            continue
+        pattern = _build_anchor_pattern(anchor)
+        if pattern is None:
+            continue
+        hits = _find_unclaimed_whole_token_matches(text, pattern, occupied)
+        if len(hits) == 1:
+            start, end = hits[0]
+            occupied.append((start, end))
+            spans.append((start, end, url))
+    spans.sort(key=lambda s: s[0])
+    return spans
+
+
+def _map_lines_to_source_offsets(source: str, lines: list[str]) -> list[tuple[int, int]]:
+    """Map dry-run wrapped lines monotonically to [start, end) offsets in ``source``."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    src_len = len(source)
+    for line in lines:
+        if not line:
+            spans.append((pos, pos))
+            continue
+        while pos < src_len and source[pos] in (" ", "\t", "\r", "\n") and not source.startswith(line, pos):
+            pos += 1
+        if source.startswith(line, pos):
+            end = pos + len(line)
+            spans.append((pos, end))
+            pos = end
+            continue
+        idx = source.find(line, pos)
+        if idx >= 0:
+            spans.append((idx, idx + len(line)))
+            pos = idx + len(line)
+            continue
+        stripped = line.rstrip(" ")
+        if stripped and source.startswith(stripped, pos):
+            end = pos + len(stripped)
+            spans.append((pos, end))
+            pos = end
+            continue
+        idx2 = source.find(stripped, pos) if stripped else -1
+        if idx2 >= 0:
+            spans.append((idx2, idx2 + len(stripped)))
+            pos = idx2 + len(stripped)
+            continue
+        spans.append((pos, pos))
+    return spans
+
+
+def _collect_rendered_body_texts(pdf: _ATSPDF, ast: CVDocumentAST) -> list[str]:
+    """Collect sanitized body text fields matching what render_ats_pdf_bytes emits."""
+    texts: list[str] = []
+    if ast.summary.strip():
+        for para in ast.summary.splitlines():
+            p = para.strip()
+            if p:
+                texts.append(pdf.txt(p))
+
+    for role in ast.experience:
+        primary = role.title or role.company or "Role"
+        texts.append(pdf.txt(primary))
+        sub_parts = [p for p in (role.company if role.title else "", role.location) if p]
+        if sub_parts:
+            texts.append(pdf.txt(" — ".join(sub_parts)))
+        for b in role.bullets:
+            texts.append(pdf.txt(b))
+
+    for proj in ast.projects:
+        has_explicit_url = bool(proj.url and _is_safe_clickable_url(proj.url))
+        if not has_explicit_url:
+            primary = proj.name or proj.role or "Project"
+            texts.append(pdf.txt(primary))
+        sub_parts = []
+        if proj.role and proj.name:
+            sub_parts.append(proj.role)
+        if proj.tech_stack:
+            sub_parts.append("Tech: " + ", ".join(proj.tech_stack))
+        if has_explicit_url:
+            sub_parts.append(_display_link_label(proj.url))
+        if sub_parts:
+            texts.append(pdf.txt(" | ".join(sub_parts)))
+        for b in proj.bullets:
+            texts.append(pdf.txt(b))
+
+    valid_skill_groups = [g for g in ast.skill_groups if g.category and g.items]
+    if valid_skill_groups:
+        for group in valid_skill_groups:
+            texts.append(pdf.txt(f"{group.category}: ") + pdf.txt(", ".join(group.items)))
+    elif ast.skills:
+        texts.append(pdf.txt(", ".join(ast.skills)))
+
+    for edu in ast.education:
+        primary = edu.degree or edu.institution or "Education"
+        texts.append(pdf.txt(primary))
+        sub_parts = [p for p in (edu.institution if edu.degree else "", edu.location) if p]
+        if sub_parts:
+            texts.append(pdf.txt(" — ".join(sub_parts)))
+        for item in edu.details:
+            texts.append(pdf.txt(item))
+
+    for cert in ast.certifications:
+        texts.append(pdf.txt(cert))
+    for item in ast.additional:
+        texts.append(pdf.txt(item))
+    for block in ast.unclassified_blocks:
+        t = block.text.strip()
+        if t:
+            texts.append(pdf.txt(t))
+    return texts
+
+
+def _filter_inline_links_for_ast(
+    pdf: _ATSPDF,
+    ast: CVDocumentAST,
+    raw_links: Any,
+) -> list[tuple[str, str]]:
+    """Normalize inline links against pdf.txt() and keep unique non-overlapping matches."""
+    normalized = _normalize_inline_links(raw_links)
+    if not normalized:
+        return []
+    prepared: list[tuple[str, str]] = []
+    seen_url_by_anchor: dict[str, str] = {}
+    conflicted: set[str] = set()
+    for anchor, url in normalized:
+        safe_anchor = pdf.txt(anchor).strip()
+        if not safe_anchor or safe_anchor in conflicted:
+            continue
+        prev = seen_url_by_anchor.get(safe_anchor)
+        if prev is not None:
+            if prev != url:
+                conflicted.add(safe_anchor)
+                prepared = [(a, u) for a, u in prepared if a != safe_anchor]
+            continue
+        seen_url_by_anchor[safe_anchor] = url
+        prepared.append((safe_anchor, url))
+    if not prepared:
+        return []
+
+    texts = _collect_rendered_body_texts(pdf, ast)
+    if not texts:
+        return []
+    claimed: list[list[tuple[int, int]]] = [[] for _ in texts]
+    ranked = sorted(enumerate(prepared), key=lambda item: (-len(item[1][0]), item[0]))
+    kept: list[tuple[int, tuple[str, str]]] = []
+    for orig_idx, (anchor, url) in ranked:
+        pattern = _build_anchor_pattern(anchor)
+        if pattern is None:
+            continue
+        hit_ti = -1
+        hit_span: tuple[int, int] | None = None
+        match_count = 0
+        for ti, text in enumerate(texts):
+            hits = _find_unclaimed_whole_token_matches(text, pattern, claimed[ti])
+            match_count += len(hits)
+            if match_count == 1 and len(hits) == 1:
+                hit_ti = ti
+                hit_span = hits[0]
+            elif match_count > 1:
+                break
+        if match_count == 1 and hit_ti >= 0 and hit_span is not None:
+            claimed[hit_ti].append(hit_span)
+            kept.append((orig_idx, (anchor, url)))
+    kept.sort(key=lambda item: item[0])
+    return [pair for _idx, pair in kept[:_MAX_INLINE_LINKS]]
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +624,107 @@ class _ATSPDF(FPDF):
         gap = 0.0 if is_first_section else self.density.section_gap
         return gap + self.density.line_h + 0.6 + self.density.rule_gap
 
-    def render_bullet(self, text: str) -> None:
+    def _emit_line_links(
+        self,
+        line_x: float,
+        origin_y: float,
+        line_h: float,
+        line_text: str,
+        line_start: int,
+        line_end: int,
+        spans: list[tuple[int, int, str]],
+    ) -> None:
+        if not line_text or not spans:
+            return
+        for span_start, span_end, url in spans:
+            if span_end <= line_start or span_start >= line_end:
+                continue
+            if not _is_safe_clickable_url(url):
+                continue
+            frag_start = max(span_start, line_start) - line_start
+            frag_end = min(span_end, line_end) - line_start
+            if frag_end <= frag_start:
+                continue
+            prefix = line_text[:frag_start]
+            frag = line_text[frag_start:frag_end]
+            if not frag:
+                continue
+            link_x = line_x + self.c_margin + self.get_string_width(prefix)
+            link_w = self.get_string_width(frag)
+            if link_w > 0:
+                self.link(link_x, origin_y, link_w, line_h, url)
+
+    def render_linked_multi_cell(
+        self,
+        width: float,
+        line_h: float,
+        text: str,
+        *,
+        inline_links: list[tuple[str, str]] | None = None,
+    ) -> None:
+        """Render wrapped text with optional inline link rectangles, keeping unlinked fast path."""
+        safe = self.txt(text)
+        spans = _resolve_inline_spans(safe, inline_links)
+        if not spans:
+            self.multi_cell(width, line_h, safe, new_x="LMARGIN", new_y="NEXT")
+            return
+        lines = self.multi_cell(width, line_h, safe, dry_run=True, output="LINES") or [safe]
+        line_offsets = _map_lines_to_source_offsets(safe, lines)
+        line_x = self.l_margin
+        for line_text, (line_start, line_end) in zip(lines, line_offsets, strict=True):
+            self.set_x(line_x)
+            self.cell(width, line_h, line_text, new_x="LMARGIN", new_y="NEXT")
+            # Use actual self.y after cell() so automatic page breaks land on the new page.
+            origin_y = self.y - line_h
+            self._emit_line_links(line_x, origin_y, line_h, line_text, line_start, line_end, spans)
+
+    def render_linked_write_pair(
+        self,
+        line_h: float,
+        bold_prefix: str,
+        regular_body: str,
+        *,
+        inline_links: list[tuple[str, str]] | None = None,
+    ) -> None:
+        """Render bold category prefix + regular items with optional inline links."""
+        safe_prefix = self.txt(bold_prefix)
+        safe_body = self.txt(regular_body)
+        combined = safe_prefix + safe_body
+        spans = _resolve_inline_spans(combined, inline_links)
+        if not spans:
+            self.set_font(self.font_family_name, "B", self.density.body_pt)
+            self.set_text_color(*_TEXT_PRIMARY_RGB)
+            self.write(line_h, safe_prefix)
+            self.set_font(self.font_family_name, "", self.density.body_pt)
+            self.write(line_h, safe_body)
+            return
+
+        def _write_slice(seg_text: str, base_offset: int, style: str) -> None:
+            if not seg_text:
+                return
+            self.set_font(self.font_family_name, style, self.density.body_pt)
+            self.set_text_color(*_TEXT_PRIMARY_RGB)
+            seg_end = base_offset + len(seg_text)
+            cursor = base_offset
+            for span_start, span_end, url in spans:
+                if span_end <= cursor or span_start >= seg_end:
+                    continue
+                if not _is_safe_clickable_url(url):
+                    continue
+                if span_start > cursor:
+                    self.write(line_h, seg_text[cursor - base_offset : span_start - base_offset])
+                link_end = min(span_end, seg_end)
+                link_start = max(span_start, cursor)
+                if link_end > link_start:
+                    self.write(line_h, seg_text[link_start - base_offset : link_end - base_offset], link=url)
+                cursor = link_end
+            if cursor < seg_end:
+                self.write(line_h, seg_text[cursor - base_offset :])
+
+        _write_slice(safe_prefix, 0, "B")
+        _write_slice(safe_body, len(safe_prefix), "")
+
+    def render_bullet(self, text: str, *, inline_links: list[tuple[str, str]] | None = None) -> None:
         bullet_glyph = "•" if self.unicode_font else "-"
         indent = 4.6
         bullet_offset = 1.2
@@ -362,7 +738,7 @@ class _ATSPDF(FPDF):
         self.cell(bullet_w, self.density.line_h, bullet_glyph, new_x="RIGHT", new_y="TOP")
         self.l_margin = orig_lm + indent
         try:
-            self.multi_cell(text_w, self.density.line_h, self.txt(text), new_x="LMARGIN", new_y="NEXT")
+            self.render_linked_multi_cell(text_w, self.density.line_h, text, inline_links=inline_links)
         finally:
             self.l_margin = orig_lm
         self.set_x(orig_lm)
@@ -381,6 +757,7 @@ class _ATSPDF(FPDF):
         *,
         left_secondary: str = "",
         link_url: str = "",
+        inline_links: list[tuple[str, str]] | None = None,
     ) -> None:
         """Render primary title + optional right-aligned dates + optional subtitle."""
         safe_left = self.txt(left_primary)
@@ -394,11 +771,15 @@ class _ATSPDF(FPDF):
 
         left_w = max(20.0, self.epw - date_w)
         clickable = bool(link_url and _is_safe_clickable_url(link_url))
+        # Explicit project/entry link wins over overlapping inline annotations on primary title.
+        primary_spans = [] if clickable else _resolve_inline_spans(safe_left, inline_links)
 
         self.set_font(self.font_family_name, "B", self.density.entry_title_pt)
         wrapped = self.multi_cell(left_w, self.density.line_h, safe_left, dry_run=True, output="LINES") or [safe_left]
+        wrapped_offsets = _map_lines_to_source_offsets(safe_left, wrapped) if primary_spans else []
+        line_x = self.l_margin
         self.set_text_color(*(self.accent_rgb if clickable else _TEXT_PRIMARY_RGB))
-        self.set_x(self.l_margin)
+        self.set_x(line_x)
         self.cell(
             left_w,
             self.density.line_h,
@@ -407,6 +788,17 @@ class _ATSPDF(FPDF):
             new_x="RIGHT" if safe_dates else "LMARGIN",
             new_y="TOP" if safe_dates else "NEXT",
         )
+        if primary_spans:
+            origin_y = self.y if safe_dates else (self.y - self.density.line_h)
+            self._emit_line_links(
+                line_x,
+                origin_y,
+                self.density.line_h,
+                wrapped[0],
+                wrapped_offsets[0][0],
+                wrapped_offsets[0][1],
+                primary_spans,
+            )
 
         if safe_dates:
             self.set_font(self.font_family_name, "", self.density.meta_pt)
@@ -416,8 +808,8 @@ class _ATSPDF(FPDF):
         if len(wrapped) > 1:
             self.set_font(self.font_family_name, "B", self.density.entry_title_pt)
             self.set_text_color(*(self.accent_rgb if clickable else _TEXT_PRIMARY_RGB))
-            for extra_line in wrapped[1:]:
-                self.set_x(self.l_margin)
+            for idx, extra_line in enumerate(wrapped[1:], start=1):
+                self.set_x(line_x)
                 self.cell(
                     left_w,
                     self.density.line_h,
@@ -426,12 +818,28 @@ class _ATSPDF(FPDF):
                     new_x="LMARGIN",
                     new_y="NEXT",
                 )
+                if primary_spans:
+                    origin_y = self.y - self.density.line_h
+                    self._emit_line_links(
+                        line_x,
+                        origin_y,
+                        self.density.line_h,
+                        extra_line,
+                        wrapped_offsets[idx][0],
+                        wrapped_offsets[idx][1],
+                        primary_spans,
+                    )
 
         if left_secondary:
             self.set_x(self.l_margin)
             self.set_font(self.font_family_name, "I", self.density.entry_sub_pt)
             self.set_text_color(*_TEXT_SECONDARY_RGB)
-            self.multi_cell(self.epw, self.density.meta_line_h, self.txt(left_secondary), new_x="LMARGIN", new_y="NEXT")
+            self.render_linked_multi_cell(
+                self.epw,
+                self.density.meta_line_h,
+                left_secondary,
+                inline_links=inline_links,
+            )
 
         self.set_text_color(*_TEXT_PRIMARY_RGB)
 
@@ -495,6 +903,34 @@ def _render_header(pdf: _ATSPDF, ast: CVDocumentAST) -> None:
         for label, link_url in segments:
             safe_label = pdf.txt(label)
             item_w = pdf.get_string_width(safe_label)
+            if item_w > pdf.epw:
+                if not first_on_line:
+                    pdf.ln(d.meta_line_h)
+                    cursor_x = pdf.l_margin
+                    pdf.set_x(cursor_x)
+                    first_on_line = True
+                wrapped_label = (
+                    pdf.multi_cell(pdf.epw, d.meta_line_h, safe_label, dry_run=True, output="LINES")
+                    or [safe_label]
+                )
+                safe_link = bool(link_url and _is_safe_clickable_url(link_url))
+                pdf.set_text_color(*(pdf.accent_rgb if safe_link else _TEXT_SECONDARY_RGB))
+                for li, chunk in enumerate(wrapped_label):
+                    is_last = li == len(wrapped_label) - 1
+                    chunk_w = min(pdf.get_string_width(chunk) + 0.4, pdf.epw)
+                    pdf.set_x(pdf.l_margin)
+                    pdf.cell(
+                        chunk_w,
+                        d.meta_line_h,
+                        chunk,
+                        link=link_url if safe_link else "",
+                        new_x="RIGHT" if is_last else "LMARGIN",
+                        new_y="TOP" if is_last else "NEXT",
+                    )
+                    cursor_x = pdf.l_margin + chunk_w
+                first_on_line = False
+                continue
+
             needed_w = item_w if first_on_line else (sep_w + item_w)
 
             if not first_on_line and (cursor_x + needed_w) > (pdf.w - pdf.r_margin + 0.2):
@@ -535,6 +971,7 @@ def _render_role_entry(
     *,
     heading_title: str | None = None,
     is_first_section: bool = False,
+    inline_links: list[tuple[str, str]] | None = None,
 ) -> None:
     primary = role.title or role.company or "Role"
     sub_parts = [p for p in (role.company if role.title else "", role.location) if p]
@@ -550,28 +987,43 @@ def _render_role_entry(
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
-            pdf.render_header_row_with_date(primary, role.dates, left_secondary=secondary)
+            pdf.render_header_row_with_date(
+                primary,
+                role.dates,
+                left_secondary=secondary,
+                inline_links=inline_links,
+            )
             for b in first_two:
-                pdf.render_bullet(b)
+                pdf.render_bullet(b, inline_links=inline_links)
         remaining = role.bullets[2:]
     elif (sec_h + head_h + (pdf.estimate_bullet_height(role.bullets[0]) if role.bullets else 0.0)) <= threshold:
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
-            pdf.render_header_row_with_date(primary, role.dates, left_secondary=secondary)
+            pdf.render_header_row_with_date(
+                primary,
+                role.dates,
+                left_secondary=secondary,
+                inline_links=inline_links,
+            )
             if role.bullets:
-                pdf.render_bullet(role.bullets[0])
+                pdf.render_bullet(role.bullets[0], inline_links=inline_links)
         remaining = role.bullets[1:]
     else:
         # Tall-block fallback: keep heading + entry header together, render bullets individually
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
-            pdf.render_header_row_with_date(primary, role.dates, left_secondary=secondary)
+            pdf.render_header_row_with_date(
+                primary,
+                role.dates,
+                left_secondary=secondary,
+                inline_links=inline_links,
+            )
         remaining = role.bullets
 
     for b in remaining:
-        pdf.render_bullet(b)
+        pdf.render_bullet(b, inline_links=inline_links)
 
 
 def _render_project_entry(
@@ -580,6 +1032,7 @@ def _render_project_entry(
     *,
     heading_title: str | None = None,
     is_first_section: bool = False,
+    inline_links: list[tuple[str, str]] | None = None,
 ) -> None:
     primary = proj.name or proj.role or "Project"
     sub_parts: list[str] = []
@@ -606,9 +1059,10 @@ def _render_project_entry(
                 proj.dates,
                 left_secondary=secondary,
                 link_url=proj.url,
+                inline_links=inline_links,
             )
             for b in first_two:
-                pdf.render_bullet(b)
+                pdf.render_bullet(b, inline_links=inline_links)
         remaining = proj.bullets[2:]
     else:
         with pdf.unbreakable():
@@ -619,11 +1073,12 @@ def _render_project_entry(
                 proj.dates,
                 left_secondary=secondary,
                 link_url=proj.url,
+                inline_links=inline_links,
             )
         remaining = proj.bullets
 
     for b in remaining:
-        pdf.render_bullet(b)
+        pdf.render_bullet(b, inline_links=inline_links)
 
 
 def _render_education_entry(
@@ -632,6 +1087,7 @@ def _render_education_entry(
     *,
     heading_title: str | None = None,
     is_first_section: bool = False,
+    inline_links: list[tuple[str, str]] | None = None,
 ) -> None:
     primary = edu.degree or edu.institution or "Education"
     sub_parts = [p for p in (edu.institution if edu.degree else "", edu.location) if p]
@@ -647,19 +1103,29 @@ def _render_education_entry(
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
-            pdf.render_header_row_with_date(primary, edu.dates, left_secondary=secondary)
+            pdf.render_header_row_with_date(
+                primary,
+                edu.dates,
+                left_secondary=secondary,
+                inline_links=inline_links,
+            )
             for item in first_two:
-                pdf.render_bullet(item)
+                pdf.render_bullet(item, inline_links=inline_links)
         remaining = edu.details[2:]
     else:
         with pdf.unbreakable():
             if heading_title:
                 pdf.render_section_heading(heading_title, is_first_section=is_first_section)
-            pdf.render_header_row_with_date(primary, edu.dates, left_secondary=secondary)
+            pdf.render_header_row_with_date(
+                primary,
+                edu.dates,
+                left_secondary=secondary,
+                inline_links=inline_links,
+            )
         remaining = edu.details
 
     for item in remaining:
-        pdf.render_bullet(item)
+        pdf.render_bullet(item, inline_links=inline_links)
 
 
 def _render_bullet_section(
@@ -668,6 +1134,7 @@ def _render_bullet_section(
     items: list[str],
     *,
     is_first_section: bool,
+    inline_links: list[tuple[str, str]] | None = None,
 ) -> None:
     if not items:
         return
@@ -676,13 +1143,13 @@ def _render_bullet_section(
     if (sec_h + first_h) <= pdf.tall_block_threshold():
         with pdf.unbreakable():
             pdf.render_section_heading(title, is_first_section=is_first_section)
-            pdf.render_bullet(items[0])
+            pdf.render_bullet(items[0], inline_links=inline_links)
         rest = items[1:]
     else:
         pdf.render_section_heading(title, is_first_section=is_first_section)
         rest = items
     for item in rest:
-        pdf.render_bullet(item)
+        pdf.render_bullet(item, inline_links=inline_links)
 
 
 # ---------------------------------------------------------------------------
@@ -698,11 +1165,23 @@ def render_ats_pdf_bytes(
 
     Returns ``(pdf_bytes, page_count)``. Performs zero disk writes.
     """
+    raw_inline_links: Any = None
     if isinstance(ast_dict, CVDocumentAST):
         ast = ast_dict
+        raw_inline_links = getattr(ast, "inline_links", None)
     else:
         validate_payload_size(ast_dict)
-        ast = CVDocumentAST.model_validate(ast_dict)
+        if "inline_links" in CVDocumentAST.model_fields:
+            ast = CVDocumentAST.model_validate(ast_dict)
+            raw_inline_links = getattr(ast, "inline_links", None)
+        else:
+            raw_inline_links = ast_dict.get("inline_links") if isinstance(ast_dict, dict) else None
+            filtered_dict = (
+                {k: v for k, v in ast_dict.items() if k != "inline_links"}
+                if isinstance(ast_dict, dict)
+                else ast_dict
+            )
+            ast = CVDocumentAST.model_validate(filtered_dict)
 
     if isinstance(style_dict, StyleTokens):
         style = style_dict
@@ -730,6 +1209,8 @@ def render_ats_pdf_bytes(
     pdf.set_creator("ATS Clean-Room PDF Builder")
     pdf.add_page()
 
+    active_inline_links = _filter_inline_links_for_ast(pdf, ast, raw_inline_links)
+
     _render_header(pdf, ast)
     first_section = True
 
@@ -744,7 +1225,12 @@ def render_ats_pdf_bytes(
                 pdf.render_section_heading("Summary", is_first_section=first_section)
                 pdf.set_font(pdf.font_family_name, "", density.body_pt)
                 pdf.set_text_color(*_TEXT_PRIMARY_RGB)
-                pdf.multi_cell(pdf.epw, density.line_h, pdf.txt(paragraphs[0]), new_x="LMARGIN", new_y="NEXT")
+                pdf.render_linked_multi_cell(
+                    pdf.epw,
+                    density.line_h,
+                    paragraphs[0],
+                    inline_links=active_inline_links,
+                )
             rest_p = paragraphs[1:]
         else:
             pdf.render_section_heading("Summary", is_first_section=first_section)
@@ -753,7 +1239,12 @@ def render_ats_pdf_bytes(
             pdf.ln(density.bullet_gap)
             pdf.set_font(pdf.font_family_name, "", density.body_pt)
             pdf.set_text_color(*_TEXT_PRIMARY_RGB)
-            pdf.multi_cell(pdf.epw, density.line_h, pdf.txt(para), new_x="LMARGIN", new_y="NEXT")
+            pdf.render_linked_multi_cell(
+                pdf.epw,
+                density.line_h,
+                para,
+                inline_links=active_inline_links,
+            )
         first_section = False
 
     # Experience
@@ -766,6 +1257,7 @@ def render_ats_pdf_bytes(
                 role,
                 heading_title="Experience" if idx == 0 else None,
                 is_first_section=first_section if idx == 0 else False,
+                inline_links=active_inline_links,
             )
         first_section = False
 
@@ -779,6 +1271,7 @@ def render_ats_pdf_bytes(
                 proj,
                 heading_title="Projects" if idx == 0 else None,
                 is_first_section=first_section if idx == 0 else False,
+                inline_links=active_inline_links,
             )
         first_section = False
 
@@ -789,11 +1282,12 @@ def render_ats_pdf_bytes(
         for idx, group in enumerate(valid_skill_groups):
             with pdf.unbreakable():
                 pdf.set_x(pdf.l_margin)
-                pdf.set_font(pdf.font_family_name, "B", density.body_pt)
-                pdf.set_text_color(*_TEXT_PRIMARY_RGB)
-                pdf.write(density.line_h, pdf.txt(f"{group.category}: "))
-                pdf.set_font(pdf.font_family_name, "", density.body_pt)
-                pdf.write(density.line_h, pdf.txt(", ".join(group.items)))
+                pdf.render_linked_write_pair(
+                    density.line_h,
+                    f"{group.category}: ",
+                    ", ".join(group.items),
+                    inline_links=active_inline_links,
+                )
                 pdf.ln(density.line_h + (0.8 if idx < len(valid_skill_groups) - 1 else 0.0))
         first_section = False
     elif ast.skills:
@@ -806,12 +1300,22 @@ def render_ats_pdf_bytes(
                 pdf.render_section_heading("Skills", is_first_section=first_section)
                 pdf.set_font(pdf.font_family_name, "", density.body_pt)
                 pdf.set_text_color(*_TEXT_PRIMARY_RGB)
-                pdf.multi_cell(pdf.epw, density.line_h, pdf.txt(skills_text), new_x="LMARGIN", new_y="NEXT")
+                pdf.render_linked_multi_cell(
+                    pdf.epw,
+                    density.line_h,
+                    skills_text,
+                    inline_links=active_inline_links,
+                )
         else:
             pdf.render_section_heading("Skills", is_first_section=first_section)
             pdf.set_font(pdf.font_family_name, "", density.body_pt)
             pdf.set_text_color(*_TEXT_PRIMARY_RGB)
-            pdf.multi_cell(pdf.epw, density.line_h, pdf.txt(skills_text), new_x="LMARGIN", new_y="NEXT")
+            pdf.render_linked_multi_cell(
+                pdf.epw,
+                density.line_h,
+                skills_text,
+                inline_links=active_inline_links,
+            )
         first_section = False
 
     # Education
@@ -824,12 +1328,19 @@ def render_ats_pdf_bytes(
                 edu,
                 heading_title="Education" if idx == 0 else None,
                 is_first_section=first_section if idx == 0 else False,
+                inline_links=active_inline_links,
             )
         first_section = False
 
     # Certifications
     if ast.certifications:
-        _render_bullet_section(pdf, "Certifications", list(ast.certifications), is_first_section=first_section)
+        _render_bullet_section(
+            pdf,
+            "Certifications",
+            list(ast.certifications),
+            is_first_section=first_section,
+            inline_links=active_inline_links,
+        )
         first_section = False
 
     # Additional + kept unclassified_blocks
@@ -844,6 +1355,7 @@ def render_ats_pdf_bytes(
             "Additional Information",
             additional_items,
             is_first_section=first_section,
+            inline_links=active_inline_links,
         )
         first_section = False
 
@@ -891,11 +1403,13 @@ def _extract_pdf_text_and_links(pdf_bytes: bytes) -> tuple[str, list[dict[str, A
             page_text = page.extract_text() or ""
             if page_text:
                 chunks.append(page_text)
-            annots = page.get("/Annots") or []
+            annots_obj = page.get("/Annots") or []
+            annots = annots_obj.get_object() if hasattr(annots_obj, "get_object") else annots_obj
             for annot_ref in annots:
                 try:
-                    annot = annot_ref.get_object()
-                    action = annot.get("/A")
+                    annot = annot_ref.get_object() if hasattr(annot_ref, "get_object") else annot_ref
+                    action_obj = annot.get("/A")
+                    action = action_obj.get_object() if hasattr(action_obj, "get_object") else action_obj
                     if action and "/URI" in action:
                         uri = str(action["/URI"]).strip()
                         if uri and uri not in seen_urls and _is_safe_clickable_url(uri):

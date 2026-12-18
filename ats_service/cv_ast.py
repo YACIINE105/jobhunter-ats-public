@@ -5,10 +5,12 @@ bounded payload sizes, strict input sanitization, and zero-fabrication guards.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from pydantic import (
     AfterValidator,
@@ -36,6 +38,7 @@ MAX_CERTIFICATIONS = 30
 MAX_ADDITIONAL = 40
 MAX_UNCLASSIFIED = 60
 MAX_LINKS = 10
+MAX_INLINE_LINKS = 64
 MAX_TECH_STACK = 25
 MAX_EDU_DETAILS = 10
 
@@ -220,9 +223,103 @@ _PHONE_RE = re.compile(
     r"(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]\d{2,4}[\s.-]\d{2,4}(?:[\s.-]\d{2,4})?"
 )
 _URL_TOKEN_RE = re.compile(
-    r"(?:https?://[^\s|,;]+|mailto:[^\s|,;]+|(?:www\.|linkedin\.com/|github\.com/|gitlab\.com/)[^\s|,;]+)",
+    r"(?:https?://[^\s|,;]+|mailto:[^\s|,;]+|(?:www\.|linkedin\.com/|github\.com/|gitlab\.com/|kaggle\.com/|huggingface\.co/)[^\s|,;]+)",
     re.IGNORECASE,
 )
+_GENERIC_LINK_ANCHORS = frozenset({
+    "github",
+    "gitlab",
+    "bitbucket",
+    "linkedin",
+    "portfolio",
+    "website",
+    "site",
+    "personal site",
+    "personal website",
+    "homepage",
+    "blog",
+    "cv",
+    "resume",
+    "repo",
+    "repository",
+    "source",
+    "source code",
+    "code",
+    "demo",
+    "live",
+    "live demo",
+    "link",
+    "url",
+    "app",
+    "web app",
+    "project",
+    "paper",
+    "arxiv",
+    "huggingface",
+    "hugging face",
+    "kaggle",
+    "medium",
+    "scholar",
+    "google scholar",
+    "email",
+    "mail",
+    "contact",
+    "profile",
+    "docs",
+    "documentation",
+    "view",
+    "open",
+    "here",
+})
+_GENERIC_URL_SLUGS = frozenset({
+    "repo",
+    "repository",
+    "code",
+    "source",
+    "demo",
+    "live",
+    "app",
+    "web",
+    "api",
+    "docs",
+    "documentation",
+    "index",
+    "home",
+    "main",
+    "master",
+    "tree",
+    "blob",
+    "readme",
+    "releases",
+    "issues",
+    "projects",
+    "portfolio",
+    "about",
+    "contact",
+    "profile",
+})
+_PROFILE_EXACT_HOSTS = frozenset({
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "huggingface.co",
+    "kaggle.com",
+})
+_HOST_SUBDOMAIN_SLUG_SUFFIXES = (
+    ".vercel.app",
+    ".netlify.app",
+    ".github.io",
+    ".gitlab.io",
+    ".streamlit.app",
+    ".hf.space",
+    ".pages.dev",
+    ".onrender.com",
+    ".fly.dev",
+    ".web.app",
+)
+_MATCH_STOPWORDS = frozenset({
+    "a", "an", "and", "or", "the", "for", "of", "to", "in", "on", "with", "by", "at", "from", "my",
+})
 _EDU_KEYWORD_RE = re.compile(
     r"\b(?:B\.?S\.?|B\.?A\.?|M\.?S\.?|M\.?A\.?|M\.?Sc\.?|B\.?Sc\.?|Ph\.?D\.?|MBA|"
     r"Bachelor|Master|Doctorate|Diploma|Degree|University|Institute|College|School|Academy|Polytechnic|Ecole|École)\b",
@@ -261,18 +358,66 @@ def _clean_multi_line(value: Any) -> Any:
     return value
 
 
+_URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_MAILBOX_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    if ":" in host:
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+    if host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if not _HOSTNAME_RE.fullmatch(host):
+        return False
+    return all(
+        0 < len(lbl) <= 63 and not lbl.startswith("-") and not lbl.endswith("-")
+        for lbl in host.split(".")
+    )
+
+
+def _clean_url_input(value: Any) -> Any:
+    if isinstance(value, str):
+        if _URL_CONTROL_RE.search(value):
+            raise ValueError("URL must not contain control characters.")
+        return value.strip()
+    return value
+
+
 def _validate_allowed_url(value: str) -> str:
-    """Allow only http://, https://, and mailto: URLs (or empty string)."""
+    """Allow only http://, https:// (with valid host), and mailto: (with valid mailbox)."""
     if not value:
         return ""
-    parsed = urlparse(value)
+    if _URL_CONTROL_RE.search(value) or any(ch.isspace() for ch in value):
+        raise ValueError("URL must not contain control characters or whitespace.")
+    try:
+        parsed = urlparse(value)
+    except ValueError as err:
+        raise ValueError("Malformed URL.") from err
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_URL_SCHEMES:
         raise ValueError("URL must use an allowed scheme: http://, https://, or mailto:.")
-    if scheme in {"http", "https"} and not parsed.netloc:
-        raise ValueError("HTTP/HTTPS URL must include a valid host.")
-    if scheme == "mailto" and not parsed.path:
-        raise ValueError("mailto: URL must include an email address.")
+    if scheme in {"http", "https"}:
+        if not parsed.netloc:
+            raise ValueError("HTTP/HTTPS URL must include a valid host.")
+        try:
+            _ = parsed.port
+        except ValueError as err:
+            raise ValueError("HTTP/HTTPS URL contains an invalid port.") from err
+        if not _is_valid_hostname(parsed.hostname or ""):
+            raise ValueError("HTTP/HTTPS URL must include a valid host.")
+        return value
+    if parsed.netloc:
+        raise ValueError("mailto: URL must not include a host/authority component.")
+    addr = (parsed.path or "").split("?", 1)[0]
+    if not _MAILBOX_RE.fullmatch(addr):
+        raise ValueError("mailto: URL must include a valid email address.")
     return value
 
 
@@ -307,7 +452,7 @@ def _has_placeholder(text: str) -> bool:
 
 CleanStr = Annotated[str, BeforeValidator(_clean_single_line)]
 CleanText = Annotated[str, BeforeValidator(_clean_multi_line)]
-SafeUrl = Annotated[str, BeforeValidator(_clean_single_line), AfterValidator(_validate_allowed_url)]
+SafeUrl = Annotated[str, BeforeValidator(_clean_url_input), AfterValidator(_validate_allowed_url)]
 ClampedMargin = Annotated[float, BeforeValidator(_clamp_margin)]
 OptionalClampedMargin = Annotated[float | None, BeforeValidator(_clamp_margin)]
 
@@ -413,6 +558,13 @@ class SkillGroup(BaseModel):
     )
 
 
+class InlineLink(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    anchor: CleanStr = Field(min_length=1, max_length=MAX_SHORT_TEXT_CHARS)
+    url: SafeUrl = Field(min_length=1, max_length=MAX_MEDIUM_TEXT_CHARS)
+
+
 class CVDocumentAST(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -440,6 +592,10 @@ class CVDocumentAST(BaseModel):
     unclassified_blocks: list[UnclassifiedBlock] = Field(
         default_factory=list,
         max_length=MAX_UNCLASSIFIED,
+    )
+    inline_links: list[InlineLink] = Field(
+        default_factory=list,
+        max_length=MAX_INLINE_LINKS,
     )
 
     @model_validator(mode="after")
@@ -506,6 +662,12 @@ class CVDocumentAST(BaseModel):
         for i, block in enumerate(self.unclassified_blocks):
             if _has_placeholder(block.text):
                 locations.append(f"unclassified_blocks[{i}].text")
+
+        for i, il in enumerate(self.inline_links):
+            if _has_placeholder(il.anchor):
+                locations.append(f"inline_links[{i}].anchor")
+            if _has_placeholder(il.url):
+                locations.append(f"inline_links[{i}].url")
 
         if locations:
             sample = ", ".join(locations[:5])
@@ -614,11 +776,20 @@ def _extract_bold_line_set(layout: dict[str, Any] | None) -> set[str]:
 
 
 def _normalize_url_token(raw: str) -> str:
+    if not isinstance(raw, str) or _URL_CONTROL_RE.search(raw):
+        return ""
     token = raw.strip().rstrip(".,;)")
     lower = token.lower()
     if lower.startswith(("http://", "https://", "mailto:")):
         candidate = token
-    elif lower.startswith(("www.", "linkedin.com/", "github.com/", "gitlab.com/")):
+    elif lower.startswith((
+        "www.",
+        "linkedin.com/",
+        "github.com/",
+        "gitlab.com/",
+        "kaggle.com/",
+        "huggingface.co/",
+    )):
         candidate = f"https://{token}"
     else:
         return ""
@@ -626,6 +797,450 @@ def _normalize_url_token(raw: str) -> str:
         return _validate_allowed_url(candidate)
     except ValueError:
         return ""
+
+
+def _canonical_url_key(url: str) -> str:
+    """Dedup key ignoring scheme/host case and trailing slash, preserving path case & query."""
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "mailto":
+        addr = (parsed.path or "").split("?", 1)[0].strip().lower()
+        return f"mailto:{addr}" if addr else ""
+    if scheme not in {"http", "https"}:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host_part = f"[{host}]" if ":" in host else host
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    path = (parsed.path or "").rstrip("/")
+    key = f"{scheme}://{netloc}{path}"
+    if parsed.query:
+        key = f"{key}?{parsed.query}"
+    if parsed.fragment:
+        key = f"{key}#{parsed.fragment}"
+    return key
+
+
+def _extract_mailto_address(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() != "mailto" or parsed.netloc:
+        return ""
+    addr = (parsed.path or "").split("?", 1)[0].strip()
+    if len(addr) <= MAX_SHORT_TEXT_CHARS and _MAILBOX_RE.fullmatch(addr):
+        return addr
+    return ""
+
+
+def _normalize_host(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_profile_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    host = _normalize_host(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    if "linkedin.com" in host or "scholar.google." in host or host == "orcid.org":
+        return True
+    if host in _PROFILE_EXACT_HOSTS and len(segs) <= 1:
+        return True
+    if host in {"medium.com", "dev.to", "substack.com", "twitter.com", "x.com", "bsky.app", "youtube.com"}:
+        if len(segs) <= 1:
+            return True
+    if not segs and not any(host.endswith(sfx) for sfx in _HOST_SUBDOMAIN_SLUG_SUFFIXES):
+        return True
+    return False
+
+
+def _extract_url_slug_candidates(url: str) -> list[str]:
+    parsed = urlparse(url)
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return []
+    host = _normalize_host(url)
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    candidates: list[str] = []
+    for seg in reversed(segs):
+        norm = _norm_heading(seg.replace("-", " ").replace("_", " ").replace(".", " "))
+        if norm and norm not in _GENERIC_URL_SLUGS:
+            candidates.append(norm)
+            break
+    for sfx in _HOST_SUBDOMAIN_SLUG_SUFFIXES:
+        if host.endswith(sfx):
+            sub = host[: -len(sfx)].split(".")[-1]
+            norm = _norm_heading(sub.replace("-", " ").replace("_", " "))
+            if norm and norm not in _GENERIC_URL_SLUGS and norm not in candidates:
+                candidates.append(norm)
+            break
+    return candidates
+
+
+def _score_project_link_match(proj_name: str, url: str, anchor: str) -> int:
+    proj_norm = _norm_heading(proj_name)
+    if not proj_norm:
+        return 0
+    proj_compact = proj_norm.replace(" ", "")
+    proj_tokens = [t for t in proj_norm.split() if t not in _MATCH_STOPWORDS]
+
+    anchor_norm = _norm_heading(anchor)
+    anchor_tokens = [t for t in anchor_norm.split() if t not in _MATCH_STOPWORDS]
+
+    best = 0
+    if anchor_norm:
+        if anchor_norm == proj_norm:
+            best = max(best, 100)
+        elif len(proj_norm) >= 4 and proj_norm in anchor_norm:
+            best = max(best, 70)
+        elif len(proj_tokens) >= 2 and set(proj_tokens).issubset(set(anchor_tokens)):
+            best = max(best, 60)
+        elif (
+            anchor_norm not in _GENERIC_LINK_ANCHORS
+            and len(anchor_norm) >= 4
+            and anchor_norm in proj_norm
+        ):
+            best = max(best, 50)
+
+    if not _is_profile_url(url):
+        for slug in _extract_url_slug_candidates(url):
+            slug_compact = slug.replace(" ", "")
+            if slug == proj_norm or (len(proj_compact) >= 4 and slug_compact == proj_compact):
+                best = max(best, 80)
+            elif len(proj_norm) >= 4 and proj_norm in slug:
+                best = max(best, 48)
+            elif len(slug) >= 4 and slug not in _GENERIC_URL_SLUGS and slug in proj_norm:
+                best = max(best, 45)
+            else:
+                slug_tokens = [t for t in slug.split() if t not in _MATCH_STOPWORDS]
+                if proj_tokens and slug_tokens:
+                    overlap = len(set(proj_tokens) & set(slug_tokens))
+                    shorter = min(len(set(proj_tokens)), len(set(slug_tokens)))
+                    if overlap >= 2 and shorter > 0 and (overlap / shorter) >= 0.6:
+                        best = max(best, 40)
+
+    return best
+
+
+def _header_link_sort_rank(url: str, anchor: str) -> int:
+    host = _normalize_host(url)
+    anchor_lower = (anchor or "").lower()
+    if "linkedin.com" in host or "linkedin" in anchor_lower:
+        return 0
+    if host == "github.com" or "github" in anchor_lower:
+        return 1
+    if host in {"gitlab.com", "bitbucket.org"} or "gitlab" in anchor_lower:
+        return 2
+    if any(kw in anchor_lower for kw in ("portfolio", "website", "personal", "homepage", "blog")):
+        return 3
+    if host == "huggingface.co" or "huggingface" in anchor_lower or "hugging face" in anchor_lower:
+        return 4
+    if host == "kaggle.com" or "kaggle" in anchor_lower:
+        return 5
+    if "scholar.google." in host or host in {"orcid.org", "arxiv.org"} or "scholar" in anchor_lower:
+        return 6
+    if host in {"medium.com", "dev.to", "substack.com"} or "medium" in anchor_lower:
+        return 7
+    return 8
+
+
+_GITHUB_RESERVED_PATHS = frozenset({
+    "about", "apps", "blog", "collections", "contact", "enterprise", "events",
+    "explore", "features", "issues", "login", "marketplace", "new", "notifications",
+    "orgs", "pricing", "pulls", "security", "settings", "signup", "sponsors",
+    "stars", "team", "topics", "trending",
+})
+_GITLAB_RESERVED_PATHS = frozenset({
+    "-", "about", "dashboard", "explore", "groups", "help", "pricing",
+    "projects", "search", "users",
+})
+_LINKEDIN_PROFILE_PATH_RE = re.compile(r"^/in/[A-Za-z0-9%._-]+$")
+_GITHUB_PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_GITLAB_PROFILE_PATH_RE = re.compile(r"^/[A-Za-z0-9_.-]+$")
+_PR_OR_ISSUE_PATH_RE = re.compile(r"/(?:pull|pulls|issues|commit|commits)/", re.IGNORECASE)
+
+
+def _is_promotable_profile_url(url: str) -> bool:
+    """Only accept exact LinkedIn /in/slug or GitHub/GitLab /username shapes on official hosts."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port not in (80, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    bare_host = host[4:] if host.startswith("www.") else host
+    path = (parsed.path or "").rstrip("/")
+    if not path:
+        return False
+    if bare_host == "linkedin.com":
+        return bool(_LINKEDIN_PROFILE_PATH_RE.fullmatch(path))
+    if bare_host == "github.com":
+        slug = path.lstrip("/").lower()
+        return slug not in _GITHUB_RESERVED_PATHS and bool(_GITHUB_PROFILE_PATH_RE.fullmatch(path))
+    if bare_host == "gitlab.com":
+        slug = path.lstrip("/").lower()
+        return slug not in _GITLAB_RESERVED_PATHS and bool(_GITLAB_PROFILE_PATH_RE.fullmatch(path))
+    return False
+
+
+def _is_pr_or_issue_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return bool(_PR_OR_ISSUE_PATH_RE.search(parsed.path or ""))
+
+
+def _clean_link_anchor(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    no_cid = _CID_TOKEN_RE.sub("", raw)
+    return sanitize_string(no_cid, allow_newlines=False)
+
+
+def _count_anchor_matches(anchor: str, folded_lines: list[str]) -> int:
+    """Count case-sensitive whitespace-folded whole-token matches with punctuation boundaries."""
+    if not anchor or not folded_lines:
+        return 0
+    if "://" in anchor or anchor.lower().startswith("mailto:") or _MAILBOX_RE.fullmatch(anchor):
+        pattern = re.compile(
+            r"(?<![^\s(\[<{\"'])" + re.escape(anchor) + r"(?=$|[\s)\]>}\"',;]|(?:\.(?:$|[\s)\]>}\"',;])))"
+        )
+    else:
+        pattern = re.compile(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)")
+    total = 0
+    for line in folded_lines:
+        total += len(pattern.findall(line))
+    return total
+
+
+def _merge_extracted_links(
+    header: dict[str, Any],
+    projects: list[dict[str, Any]],
+    links: Sequence[Any] | None,
+    *,
+    header_lines: list[str] | None = None,
+    body_lines: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Classify and merge safe extracted hyperlinks per WP1 rules 1-4.
+
+    Returns validated ``inline_links`` (``[{"anchor": ..., "url": ...}, ...]``).
+    Never truncates destinations and never appends unmatched URLs to visible text.
+    """
+    header_folded = [_WS_RE.sub(" ", ln).strip() for ln in (header_lines or ()) if ln and ln.strip()]
+    body_folded = [_WS_RE.sub(" ", ln).strip() for ln in (body_lines or ()) if ln and ln.strip()]
+
+    # Preserve existing literal project.url entries
+    project_url_keys: set[str] = {
+        _canonical_url_key(str(proj.get("url") or ""))
+        for proj in projects
+        if str(proj.get("url") or "").strip()
+    }
+    project_url_keys.discard("")
+
+    # Preserve existing literal header.links (deduped by canonical key, capped at MAX_LINKS)
+    header_links_out: list[str] = []
+    seen_header_keys: set[str] = set()
+    for existing_url in list(header.get("links") or []):
+        if not isinstance(existing_url, str) or _URL_CONTROL_RE.search(existing_url):
+            continue
+        candidate = existing_url.strip()
+        if not candidate or len(candidate) > MAX_MEDIUM_TEXT_CHARS:
+            continue
+        try:
+            valid = _validate_allowed_url(candidate)
+        except ValueError:
+            continue
+        key = _canonical_url_key(valid)
+        if not key or key in seen_header_keys:
+            continue
+        if len(header_links_out) >= MAX_LINKS:
+            break
+        seen_header_keys.add(key)
+        header_links_out.append(valid)
+
+    if not links:
+        header["links"] = header_links_out
+        return []
+
+    def _active_email_key() -> str:
+        email = str(header.get("email") or "").strip().lower()
+        return f"mailto:{email}" if email else ""
+
+    # Step 0: validate every source link independently (no truncation)
+    validated_items: list[tuple[str, str]] = []
+    for item in links:
+        if isinstance(item, dict):
+            raw_url = item.get("url")
+            raw_anchor = item.get("anchor", "")
+            if raw_anchor is None:
+                raw_anchor = ""
+            if not isinstance(raw_url, str) or not isinstance(raw_anchor, str):
+                continue
+        elif isinstance(item, str):
+            raw_url = item
+            raw_anchor = ""
+        else:
+            raw_url = getattr(item, "url", None)
+            raw_anchor = getattr(item, "anchor", "")
+            if raw_anchor is None:
+                raw_anchor = ""
+            if not isinstance(raw_url, str) or not isinstance(raw_anchor, str):
+                continue
+
+        if _URL_CONTROL_RE.search(raw_url):
+            continue
+        url = raw_url.strip()
+        if not url or len(url) > MAX_MEDIUM_TEXT_CHARS:
+            continue
+        try:
+            url = _validate_allowed_url(url)
+        except ValueError:
+            continue
+
+        anchor = _clean_link_anchor(raw_anchor)
+        if len(anchor) > MAX_SHORT_TEXT_CHARS:
+            continue
+
+        validated_items.append((url, anchor))
+
+    # Index project names (whitespace-folded, case-sensitive) for non-ambiguous project.url preservation
+    project_name_indices: dict[str, list[int]] = {}
+    project_titles_by_url: dict[str, list[str]] = {}
+    for p_idx, proj in enumerate(projects):
+        pname = _WS_RE.sub(" ", str(proj.get("name") or "")).strip()
+        if pname:
+            project_name_indices.setdefault(pname, []).append(p_idx)
+        purl_key = _canonical_url_key(str(proj.get("url") or ""))
+        if purl_key:
+            project_titles_by_url.setdefault(purl_key, []).append(pname)
+
+    def _overlaps_project_title(anchor: str, url_key: str) -> bool:
+        titles = project_titles_by_url.get(url_key)
+        if not titles or not anchor:
+            return False
+        if _canonical_url_key(anchor) == url_key:
+            return True
+        anchor_low = anchor.lower()
+        for pname in titles:
+            if not pname:
+                continue
+            if anchor_low == pname.lower():
+                return True
+            if _count_anchor_matches(anchor, [pname]) > 0:
+                return True
+        return False
+
+    # Apply Rules 1-3 in order and collect Rule 4 inline candidates
+    header_candidates: list[tuple[str, str, bool]] = []
+    inline_candidates: list[tuple[str, str, str, int]] = []  # (anchor, url, url_key, body_hits)
+    label_dest_keys: dict[str, set[str]] = {}
+
+    for url, anchor in validated_items:
+        url_key = _canonical_url_key(url)
+        if not url_key:
+            continue
+        mailto_addr = _extract_mailto_address(url)
+        header_hits = _count_anchor_matches(anchor, header_folded) if anchor else 0
+        body_hits = _count_anchor_matches(anchor, body_folded) if anchor else 0
+
+        # Rule 1: mailto handling
+        if mailto_addr:
+            active_email = str(header.get("email") or "").strip().lower()
+            if active_email and mailto_addr.lower() == active_email:
+                continue
+            if header_hits > 0 and body_hits == 0:
+                if not active_email:
+                    header["email"] = mailto_addr
+                continue
+            if body_hits > 0 and header_hits == 0:
+                label_dest_keys.setdefault(anchor, set()).add(url_key)
+                inline_candidates.append((anchor, url, url_key, body_hits))
+            # Ambiguous cross-section or unmatched mailto is skipped
+            continue
+
+        # Ambiguous cross-section match -> skip completely
+        if header_hits > 0 and body_hits > 0:
+            continue
+
+        # Rule 2: body-only matches become inline_links; project.url wins only for overlapping title/literal spans
+        if body_hits > 0 and header_hits == 0:
+            if _overlaps_project_title(anchor, url_key):
+                continue
+            label_dest_keys.setdefault(anchor, set()).add(url_key)
+            inline_candidates.append((anchor, url, url_key, body_hits))
+            continue
+
+        # Rule 3: header-only web anchors OR exact official profile shapes without anchor evidence
+        if header_hits > 0 and body_hits == 0:
+            header_candidates.append((url, url_key, True))
+        elif _is_promotable_profile_url(url):
+            header_candidates.append((url, url_key, False))
+
+    # Rule 3 finalization: deduplicate header.links ignoring scheme/host case & trailing slash, cap at MAX_LINKS
+    active_email_key = _active_email_key()
+    for url, url_key, has_header_anchor in header_candidates:
+        if url_key == active_email_key or url_key in seen_header_keys:
+            continue
+        if not has_header_anchor and url_key in project_url_keys:
+            continue
+        if len(header_links_out) >= MAX_LINKS:
+            break
+        seen_header_keys.add(url_key)
+        header_links_out.append(url)
+    header["links"] = header_links_out
+
+    # Rule 4: deduplicate inline_links in source order; skip conflicting labels & non-unique occurrences
+    inline_links_out: list[dict[str, str]] = []
+    seen_inline_pairs: set[tuple[str, str]] = set()
+    for anchor, url, url_key, body_hits in inline_candidates:
+        if not anchor:
+            continue
+        if body_hits != 1:
+            continue
+        if len(label_dest_keys.get(anchor, ())) > 1:
+            continue
+        pair = (anchor, url_key)
+        if pair in seen_inline_pairs:
+            continue
+        seen_inline_pairs.add(pair)
+
+        # Populate empty project.url when a unique body anchor exactly matches a unique project name
+        # (never hijack with profile or PR/issue/commit links; never overwrite existing project.url)
+        if not _is_pr_or_issue_url(url) and not _is_promotable_profile_url(url):
+            matches = project_name_indices.get(anchor, [])
+            if len(matches) == 1:
+                proj = projects[matches[0]]
+                if not str(proj.get("url") or "").strip():
+                    proj["url"] = url
+                    project_url_keys.add(url_key)
+
+        if len(inline_links_out) >= MAX_INLINE_LINKS:
+            break
+        inline_links_out.append({"anchor": anchor, "url": url})
+
+    return inline_links_out
 
 
 def _is_entry_header(line: str, bold_lines: set[str]) -> bool:
@@ -766,6 +1381,7 @@ def extract_cv_ast(
     cv_text: str,
     layout: dict[str, Any] | None = None,
     jd_missing_skills: list[str] | None = None,
+    links: Sequence[Any] | None = (),
 ) -> dict[str, Any]:
     """Deterministically parse raw CV text into a CVDocumentAST-compatible dict.
 
@@ -804,6 +1420,8 @@ def extract_cv_ast(
     current_section: str = "header"
     header_lines_seen = 0
     last_target: str | None = None
+    header_raw_lines: list[str] = []
+    body_raw_lines: list[str] = []
 
     def _add_unclassified(text: str, suggested: str) -> None:
         nonlocal last_target
@@ -897,6 +1515,7 @@ def extract_cv_ast(
         bullet_body = bullet_match.group(2).strip() if bullet_match else ""
 
         if current_section == "header":
+            header_raw_lines.append(cleaned_line)
             header_lines_seen += 1
             line_work = cleaned_line
             extracted_contact = False
@@ -950,6 +1569,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "summary":
+            body_raw_lines.append(cleaned_line)
             piece = bullet_body or cleaned_line
             projected = " ".join([*summary_lines, piece])
             if len(projected) <= MAX_SUMMARY_CHARS:
@@ -960,6 +1580,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "experience":
+            body_raw_lines.append(cleaned_line)
             if bullet_match:
                 if experience and len(experience[-1]["bullets"]) < MAX_BULLETS_PER_ENTRY:
                     experience[-1]["bullets"].append(bullet_body[:MAX_BULLET_CHARS])
@@ -985,6 +1606,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "projects":
+            body_raw_lines.append(cleaned_line)
             if bullet_match:
                 if projects and len(projects[-1]["bullets"]) < MAX_BULLETS_PER_ENTRY:
                     projects[-1]["bullets"].append(bullet_body[:MAX_BULLET_CHARS])
@@ -1010,6 +1632,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "skills":
+            body_raw_lines.append(cleaned_line)
             body = bullet_body or cleaned_line
             raw_tokens: list[str] = []
             target_group: dict[str, Any] | None = None
@@ -1056,6 +1679,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "education":
+            body_raw_lines.append(cleaned_line)
             last_target = None
             if bullet_match:
                 if education and len(education[-1]["details"]) < MAX_EDU_DETAILS:
@@ -1075,6 +1699,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "certifications":
+            body_raw_lines.append(cleaned_line)
             last_target = None
             item = bullet_body or cleaned_line
             if len(certifications) < MAX_CERTIFICATIONS:
@@ -1084,6 +1709,7 @@ def extract_cv_ast(
             continue
 
         if current_section == "additional":
+            body_raw_lines.append(cleaned_line)
             last_target = None
             item = bullet_body or cleaned_line
             if len(additional) < MAX_ADDITIONAL:
@@ -1092,8 +1718,18 @@ def extract_cv_ast(
                 _add_unclassified(item, "additional")
             continue
 
+        body_raw_lines.append(cleaned_line)
         if not _try_join_unclassified(cleaned_line):
             _add_unclassified(cleaned_line, _suggest_section(cleaned_line, "additional"))
+
+    # Preserve embedded /URI hyperlinks (mailto:, header links, project.url, and body inline_links)
+    inline_links = _merge_extracted_links(
+        header,
+        projects,
+        links,
+        header_lines=header_raw_lines,
+        body_lines=body_raw_lines,
+    )
 
     # Inspect experience & project bullets for lossless weak-verb fixes and metric prompts
     for sec_name, entries in (("experience", experience), ("projects", projects)):
@@ -1149,6 +1785,7 @@ def extract_cv_ast(
         "certifications": certifications,
         "additional": additional,
         "unclassified_blocks": unclassified_blocks,
+        "inline_links": inline_links,
     }
 
     return {
