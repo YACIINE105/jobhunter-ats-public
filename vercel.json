@@ -5,8 +5,10 @@
       "src": "api/index.py",
       "use": "@vercel/python",
       "config": {
+        "maxDuration": 60,
         "includeFiles": [
           "ats_service/static/**",
+          "ats_service/prompts/**",
           "job_hunter/web/static/**",
           "cv_tailor/**"
         ]
@@ -18,10 +20,5 @@
       "src": "/(.*)",
       "dest": "/api/index.py"
     }
-  ],
-  "functions": {
-    "api/index.py": {
-      "maxDuration": 60
-    }
-  }
+  ]
 }
