@@ -38,15 +38,17 @@ function getSharedMetricEdit(checkData, promptId, fallbackMap) {
 }
 
 function setSharedMetricEdit(checkData, promptId, value, fallbackMap) {
-  if (!promptId) return;
+  if (!promptId) return false;
   if (window.AtsFixStudio && typeof window.AtsFixStudio.setMetricEdit === "function") {
-    window.AtsFixStudio.setMetricEdit(checkData, promptId, value);
+    const accepted = window.AtsFixStudio.setMetricEdit(checkData, promptId, value);
+    if (!accepted) return false;
   }
   if (value === null || value === undefined) {
     fallbackMap.delete(promptId);
   } else {
     fallbackMap.set(promptId, String(value));
   }
+  return true;
 }
 
 function clearSharedMetricEdit(checkData, promptId, originalText, fallbackMap) {
@@ -926,6 +928,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         x0: Number(hint.x0) || 0,
         lineNo: hint.target_line_no ?? hint.line_no,
         section: hint.target_section || hint.section || "",
+        category: hint.category || "",
         title: hint.title || "Suggested insertion",
         suggestion: hint.suggestion || "",
         severity: "insert",
@@ -1023,6 +1026,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             id: hint.id,
             pinNum,
             severity: "insert",
+            category: hint.category || "",
             badgeText: "Insert",
             badgeTone: "insert",
             pageNo: hint.pageNo,
@@ -1045,6 +1049,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         id: hint.id,
         pinNum: hint.pinNum,
         severity: "insert",
+        category: hint.category || "",
         badgeText: "Insert",
         badgeTone: "insert",
         pageNo: hint.pageNo,
@@ -1062,6 +1067,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         id: hint.id ? String(hint.id) : `ins-${idx}`,
         lineNo: hint.target_line_no,
         section: hint.target_section || hint.section || "",
+        category: hint.category || "",
         title: hint.title || "Suggested insertion",
         suggestion: hint.suggestion || "",
         severity: "insert",
@@ -1172,6 +1178,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             id: hint.id,
             pinNum: hint.pinNum,
             severity: "insert",
+            category: hint.category || "",
             badgeText: "Insert",
             badgeTone: "insert",
             lineNo: hint.lineNo,
@@ -1190,6 +1197,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         id: hint.id,
         pinNum: hint.pinNum,
         severity: "insert",
+        category: hint.category || "",
         badgeText: "Insert",
         badgeTone: "insert",
         lineNo: hint.lineNo,
@@ -1511,6 +1519,320 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   const metricPromptMap = buildMetricPromptMap(checkData);
   const localMetricFallback = new Map();
   const cardSyncCallbacks = [];
+  const cardXyzSyncCallbacks = [];
+  const extractedXyzByPromptId = new Map();
+  const xyzDraftByPromptId = new Map();
+  const activeControllers = new Set();
+  const activeTimers = new Set();
+
+  const stopTimer = (timerId) => {
+    if (timerId !== null && timerId !== undefined) {
+      clearInterval(timerId);
+      activeTimers.delete(timerId);
+    }
+  };
+
+  const startElapsedTimer = (timerEl) => {
+    const startedAt = Date.now();
+    timerEl.textContent = "0.0s";
+    timerEl.hidden = false;
+    const id = setInterval(() => {
+      const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+      timerEl.textContent = `${secs}s`;
+    }, 100);
+    activeTimers.add(id);
+    return id;
+  };
+
+  const XYZ_FIELD_LABELS = {
+    x: "Achievement (X)",
+    y: "Metric (Y)",
+    z: "Method (Z)",
+  };
+
+  const getRemainingMissingFields = (promptId) => {
+    if (!promptId) return [];
+    const extracted = extractedXyzByPromptId.get(promptId);
+    if (!extracted || !Array.isArray(extracted.missing)) return [];
+    const draft = xyzDraftByPromptId.get(promptId) || extracted;
+    return extracted.missing.filter((k) => {
+      const v = draft && typeof draft[k] === "string" ? draft[k].trim() : "";
+      return !v;
+    });
+  };
+
+  const formatMissingBadgeText = (missing) => {
+    if (!Array.isArray(missing) || missing.length === 0) return "";
+    const labels = missing.map((k) => XYZ_FIELD_LABELS[k] || String(k).toUpperCase());
+    return `Missing: ${labels.join(", ")}`;
+  };
+
+  const getBatchReadyRewriteItems = () => {
+    const ready = [];
+    for (const [pid, mp] of metricPromptMap.entries()) {
+      if (
+        window.AtsFixStudio &&
+        typeof window.AtsFixStudio.isPromptSkipped === "function" &&
+        window.AtsFixStudio.isPromptSkipped(checkData, pid)
+      ) {
+        continue;
+      }
+      const draft = xyzDraftByPromptId.get(pid);
+      if (!draft) continue;
+      const x = String(draft.x || "").trim();
+      const y = String(draft.y || "").trim();
+      const z = String(draft.z || "").trim();
+      if (
+        INLINE_PLACEHOLDER_RE.test(x) ||
+        INLINE_PLACEHOLDER_RE.test(y) ||
+        INLINE_PLACEHOLDER_RE.test(z)
+      ) {
+        continue;
+      }
+      const extracted = extractedXyzByPromptId.get(pid);
+      let userFilledMissing = false;
+      if (extracted && Array.isArray(extracted.missing) && extracted.missing.length > 0) {
+        userFilledMissing = extracted.missing.some((k) => {
+          const val = k === "x" ? x : k === "y" ? y : z;
+          const prev = String(extracted[k] || "").trim();
+          return Boolean(val) && val !== prev;
+        });
+      } else if (x && y) {
+        userFilledMissing = true;
+      }
+      if (!userFilledMissing) continue;
+      const sourceBullet =
+        mp && typeof mp.bullet_text === "string" && mp.bullet_text.trim()
+          ? mp.bullet_text.trim()
+          : "";
+      ready.push({ id: pid, source_bullet: sourceBullet, x, y, z });
+    }
+    return ready;
+  };
+
+  let batchXyzBar = null;
+  let updateBatchReadyState = () => {};
+
+  if (metricPromptMap.size > 0) {
+    batchXyzBar = el("div", "ats-batch-xyz-bar");
+    const analyzeBtn = el("button", "ats-batch-xyz-btn", "Analyze All Bullets (AI)");
+    analyzeBtn.type = "button";
+    const enhanceBtn = el(
+      "button",
+      "ats-batch-xyz-btn ats-batch-xyz-btn--secondary",
+      "Enhance Ready Bullets (AI)"
+    );
+    enhanceBtn.type = "button";
+    enhanceBtn.disabled = true;
+    const batchCancelBtn = el(
+      "button",
+      "ats-batch-xyz-btn ats-batch-xyz-btn--cancel",
+      "Cancel"
+    );
+    batchCancelBtn.type = "button";
+    batchCancelBtn.hidden = true;
+    const batchTimerEl = el("span", "ats-batch-xyz-timer", "0.0s");
+    batchTimerEl.hidden = true;
+    const batchStatusEl = el("span", "ats-batch-xyz-status");
+    batchStatusEl.setAttribute("aria-live", "polite");
+    batchStatusEl.hidden = true;
+
+    batchXyzBar.appendChild(analyzeBtn);
+    batchXyzBar.appendChild(enhanceBtn);
+    batchXyzBar.appendChild(batchCancelBtn);
+    batchXyzBar.appendChild(batchTimerEl);
+    batchXyzBar.appendChild(batchStatusEl);
+    rail.appendChild(batchXyzBar);
+
+    let batchInFlight = false;
+    let batchController = null;
+    let batchTimerId = null;
+
+    const setBatchStatus = (text, variant) => {
+      batchStatusEl.className =
+        "ats-batch-xyz-status" + (variant ? ` ats-batch-xyz-status--${variant}` : "");
+      batchStatusEl.textContent = text || "";
+      batchStatusEl.hidden = !text;
+    };
+
+    updateBatchReadyState = () => {
+      const readyCount = getBatchReadyRewriteItems().length;
+      enhanceBtn.disabled = batchInFlight || readyCount === 0;
+      enhanceBtn.textContent =
+        readyCount > 0
+          ? `Enhance Ready Bullets (AI) (${readyCount})`
+          : "Enhance Ready Bullets (AI)";
+    };
+
+    const finishBatchOp = () => {
+      stopTimer(batchTimerId);
+      batchTimerId = null;
+      if (batchController) {
+        activeControllers.delete(batchController);
+        batchController = null;
+      }
+      batchInFlight = false;
+      batchCancelBtn.hidden = true;
+      batchTimerEl.hidden = true;
+      analyzeBtn.disabled = false;
+      updateBatchReadyState();
+    };
+
+    batchCancelBtn.addEventListener("click", () => {
+      if (batchController) {
+        batchController.abort();
+      }
+    });
+
+    analyzeBtn.addEventListener("click", async () => {
+      if (batchInFlight || typeof fetch !== "function") return;
+      const bullets = [];
+      for (const [pid, mp] of metricPromptMap.entries()) {
+        const txt = mp && typeof mp.bullet_text === "string" ? mp.bullet_text.trim() : "";
+        if (txt) bullets.push({ id: pid, bullet: txt });
+        if (bullets.length >= 32) break;
+      }
+      if (bullets.length === 0) return;
+
+      batchInFlight = true;
+      analyzeBtn.disabled = true;
+      enhanceBtn.disabled = true;
+      batchCancelBtn.hidden = false;
+      batchTimerId = startElapsedTimer(batchTimerEl);
+      setBatchStatus("Analyzing bullets (~15–25s)...", "running");
+
+      batchController = typeof AbortController === "function" ? new AbortController() : null;
+      if (batchController) activeControllers.add(batchController);
+
+      try {
+        const fetchOpts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bullets }),
+        };
+        if (batchController) fetchOpts.signal = batchController.signal;
+
+        const resp = await fetch("/api/v1/studio/xyz/extract", fetchOpts);
+        if (!resp.ok) {
+          setBatchStatus("Could not analyze bullets right now.", "error");
+          return;
+        }
+        const data = await resp.json().catch(() => null);
+        const items = data && Array.isArray(data.items) ? data.items : [];
+        let missingCount = 0;
+        for (const row of items) {
+          if (!row || !row.id) continue;
+          const pid = String(row.id);
+          const ex = {
+            x: typeof row.x === "string" ? row.x.trim() : "",
+            y: typeof row.y === "string" ? row.y.trim() : "",
+            z: typeof row.z === "string" ? row.z.trim() : "",
+            missing: Array.isArray(row.missing) ? row.missing.map(String) : [],
+          };
+          if (ex.missing.length > 0) missingCount += 1;
+          extractedXyzByPromptId.set(pid, ex);
+          const existingDraft = xyzDraftByPromptId.get(pid);
+          xyzDraftByPromptId.set(pid, {
+            x: existingDraft && existingDraft.x.trim() ? existingDraft.x : ex.x,
+            y: existingDraft && existingDraft.y.trim() ? existingDraft.y : ex.y,
+            z: existingDraft && existingDraft.z.trim() ? existingDraft.z : ex.z,
+          });
+        }
+        for (const syncXyz of cardXyzSyncCallbacks) {
+          syncXyz();
+        }
+        setBatchStatus(
+          missingCount > 0
+            ? `Analyzed ${items.length} bullets · ${missingCount} need missing details`
+            : `Analyzed ${items.length} bullets`,
+          "done"
+        );
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          setBatchStatus("Analysis cancelled.", "");
+        } else {
+          setBatchStatus("Bullet analysis failed — try again.", "error");
+        }
+      } finally {
+        finishBatchOp();
+      }
+    });
+
+    enhanceBtn.addEventListener("click", async () => {
+      if (batchInFlight || typeof fetch !== "function") return;
+      const items = getBatchReadyRewriteItems().slice(0, 32);
+      if (items.length === 0) return;
+
+      batchInFlight = true;
+      analyzeBtn.disabled = true;
+      enhanceBtn.disabled = true;
+      batchCancelBtn.hidden = false;
+      batchTimerId = startElapsedTimer(batchTimerEl);
+      setBatchStatus(
+        `Enhancing ${pluralize(items.length, "ready bullet")}...`,
+        "running"
+      );
+
+      batchController = typeof AbortController === "function" ? new AbortController() : null;
+      if (batchController) activeControllers.add(batchController);
+
+      try {
+        const fetchOpts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items }),
+        };
+        if (batchController) fetchOpts.signal = batchController.signal;
+
+        const resp = await fetch("/api/v1/studio/xyz/rewrite", fetchOpts);
+        if (!resp.ok) {
+          setBatchStatus("Could not enhance bullets right now.", "error");
+          return;
+        }
+        const data = await resp.json().catch(() => null);
+        const outItems = data && Array.isArray(data.items) ? data.items : [];
+        let appliedCount = 0;
+        const appliedIds = new Set();
+        for (const row of outItems) {
+          if (!row || !row.id || row.verified === false) continue;
+          const pid = String(row.id);
+          const bullet = typeof row.bullet === "string" ? row.bullet.trim() : "";
+          if (!bullet || INLINE_PLACEHOLDER_RE.test(bullet)) continue;
+          const saved = setSharedMetricEdit(checkData, pid, bullet, localMetricFallback);
+          if (saved) {
+            appliedCount += 1;
+            appliedIds.add(pid);
+            if (window.AtsFixStudio && typeof window.AtsFixStudio.skipMetricPrompt === "function") {
+              window.AtsFixStudio.skipMetricPrompt(checkData, pid, false);
+            }
+          }
+        }
+        if (activeInlineEditor && activeInlineEditor.promptId && appliedIds.has(activeInlineEditor.promptId)) {
+          activeInlineEditor.close();
+        }
+        for (const syncFn of cardSyncCallbacks) {
+          syncFn();
+        }
+        for (const syncXyz of cardXyzSyncCallbacks) {
+          syncXyz();
+        }
+        setBatchStatus(
+          appliedCount > 0
+            ? `Enhanced & applied ${pluralize(appliedCount, "bullet")}`
+            : "No verified enhancements returned.",
+          appliedCount > 0 ? "done" : "error"
+        );
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          setBatchStatus("Enhancement cancelled.", "");
+        } else {
+          setBatchStatus("Bullet enhancement failed — try again.", "error");
+        }
+      } finally {
+        finishBatchOp();
+      }
+    });
+  }
 
   const clearDirtyWarnings = () => {
     for (const banner of rail.querySelectorAll(".ats-inline-dirty-warn")) {
@@ -1530,8 +1852,443 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     return locParts.join(" · ");
   };
 
+  const optInSkillsList = Array.isArray(checkData?.cv_ast?.opt_in_skills)
+    ? checkData.cv_ast.opt_in_skills.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+
+  const isMissingKeywordsInsertItem = (item) => {
+    if (item.severity !== "insert" || optInSkillsList.length === 0) return false;
+    if (item.category === "missing_placement") return true;
+    return /missing\s+(?:jd\s+)?(?:keyword|skill)/i.test(String(item.title || ""));
+  };
+
   for (const item of railItems) {
     const isEditCard = item.kind === "edit";
+    if (!isEditCard && isMissingKeywordsInsertItem(item)) {
+      const insertArticle = el("article", "ats-cvp-note ats-cvp-note--insert");
+      insertArticle.dataset.itemId = item.id;
+      insertArticle.dataset.severity = item.severity;
+      insertArticle.dataset.lineNo = String(item.lineNo ?? "");
+
+      const navBtn = el("button", "ats-cvp-note-nav");
+      navBtn.type = "button";
+      const noteHead = el("span", "ats-cvp-note-head");
+      if (item.pinNum) {
+        noteHead.appendChild(el("span", "ats-cvp-pin-num", String(item.pinNum)));
+      }
+      const insertBadge = el(
+        "span",
+        "ats-cvp-note-badge ats-cvp-note-badge--insert",
+        item.badgeText || "Insert"
+      );
+      noteHead.appendChild(insertBadge);
+      const locText = buildLocText(item);
+      if (locText) {
+        noteHead.appendChild(el("span", "ats-cvp-note-loc", locText));
+      }
+      navBtn.appendChild(noteHead);
+      if (item.title) {
+        navBtn.appendChild(el("span", "ats-cvp-note-title", item.title));
+      }
+      if (item.suggestion) {
+        navBtn.appendChild(el("span", "ats-cvp-note-body", item.suggestion));
+      }
+      navBtn.addEventListener("click", () => {
+        activateItem(item.id, { scrollPaper: true, scrollRail: false });
+      });
+      insertArticle.appendChild(navBtn);
+
+      const cardActions = el("div", "ats-inline-card-actions");
+      const addSkillsToggle = el(
+        "button",
+        "ats-inline-action-btn ats-inline-action-btn--edit",
+        "Add Skills →"
+      );
+      addSkillsToggle.type = "button";
+      addSkillsToggle.setAttribute("aria-expanded", "false");
+      cardActions.appendChild(addSkillsToggle);
+      insertArticle.appendChild(cardActions);
+
+      const insertPanel = el("div", "ats-inline-insert-panel");
+      insertPanel.hidden = true;
+      insertArticle.appendChild(insertPanel);
+
+      const existingGroups = Array.isArray(checkData?.cv_ast?.ast?.skill_groups)
+        ? checkData.cv_ast.ast.skill_groups
+        : Array.isArray(checkData?.cv_ast?.skill_groups)
+          ? checkData.cv_ast.skill_groups
+          : [];
+      const existingGroupNames = existingGroups
+        .map((g) => String(g?.category || "").trim())
+        .filter(Boolean);
+      const existingGroupSet = new Set(existingGroupNames.map((n) => n.toLowerCase()));
+
+      const selectedSkills = new Set();
+      const draftPlacements = new Map();
+      let isApplied = false;
+      let placeInFlight = false;
+      let placeController = null;
+      let placeTimerId = null;
+
+      const chipsWrap = el("div", "ats-inline-insert-chips");
+      const placeActions = el("div", "ats-inline-insert-actions");
+      const placeAiBtn = el("button", "ats-batch-xyz-btn", "Place in Right Categories (AI)");
+      placeAiBtn.type = "button";
+      placeAiBtn.disabled = true;
+      const placeCancelBtn = el(
+        "button",
+        "ats-batch-xyz-btn ats-batch-xyz-btn--cancel",
+        "Cancel"
+      );
+      placeCancelBtn.type = "button";
+      placeCancelBtn.hidden = true;
+      const placeTimerEl = el("span", "ats-batch-xyz-timer", "0.0s");
+      placeTimerEl.hidden = true;
+      const placeStatusEl = el("span", "ats-batch-xyz-status");
+      placeStatusEl.setAttribute("aria-live", "polite");
+      placeStatusEl.hidden = true;
+      placeActions.appendChild(placeAiBtn);
+      placeActions.appendChild(placeCancelBtn);
+      placeActions.appendChild(placeTimerEl);
+      placeActions.appendChild(placeStatusEl);
+
+      const previewList = el("div", "ats-inline-insert-preview-list");
+      previewList.hidden = true;
+
+      const applyRow = el("div", "ats-inline-insert-actions");
+      const applyCategoriesBtn = el(
+        "button",
+        "ats-inline-insert-apply-btn",
+        "Apply categories"
+      );
+      applyCategoriesBtn.type = "button";
+      applyCategoriesBtn.hidden = true;
+      applyCategoriesBtn.disabled = true;
+      applyRow.appendChild(applyCategoriesBtn);
+
+      const setPlaceStatus = (text, variant) => {
+        placeStatusEl.className =
+          "ats-batch-xyz-status" + (variant ? ` ats-batch-xyz-status--${variant}` : "");
+        placeStatusEl.textContent = text || "";
+        placeStatusEl.hidden = !text;
+      };
+
+      const syncInsertCardBadge = () => {
+        let appliedCount = 0;
+        if (
+          window.AtsFixStudio &&
+          typeof window.AtsFixStudio.getAppliedSkillPlacements === "function"
+        ) {
+          const applied = window.AtsFixStudio.getAppliedSkillPlacements(checkData);
+          appliedCount = Array.isArray(applied) ? applied.length : 0;
+        }
+        const showApplied = isApplied || appliedCount > 0;
+        insertBadge.classList.remove(
+          "ats-cvp-note-badge--insert",
+          "ats-inline-status--edited"
+        );
+        if (showApplied) {
+          insertBadge.textContent = "Applied";
+          insertBadge.classList.add("ats-inline-status--edited");
+          insertArticle.classList.add("is-edited");
+        } else {
+          insertBadge.textContent = item.badgeText || "Insert";
+          insertBadge.classList.add("ats-cvp-note-badge--insert");
+          insertArticle.classList.remove("is-edited");
+        }
+      };
+      cardSyncCallbacks.push(syncInsertCardBadge);
+
+      const renderPlacementPreview = () => {
+        clearNode(previewList);
+        const activeList = [];
+        for (const sk of selectedSkills) {
+          const p = draftPlacements.get(sk);
+          if (p) activeList.push(p);
+        }
+        if (activeList.length === 0) {
+          previewList.hidden = true;
+          applyCategoriesBtn.hidden = true;
+          applyCategoriesBtn.disabled = true;
+          return;
+        }
+        previewList.hidden = false;
+        applyCategoriesBtn.hidden = false;
+        applyCategoriesBtn.disabled = false;
+
+        for (const placement of activeList) {
+          const row = el("div", "ats-inline-insert-preview-row");
+          row.appendChild(
+            el("span", "ats-inline-insert-preview-skill", `${placement.skill} →`)
+          );
+
+          const catWrap = el("span", "ats-inline-insert-preview-cat");
+          const sel = el("select", "ats-inline-select");
+          sel.setAttribute("aria-label", `Category for ${placement.skill}`);
+
+          const optCategories = [];
+          const seenCats = new Set();
+          for (const gName of existingGroupNames) {
+            const low = gName.toLowerCase();
+            if (!seenCats.has(low)) {
+              seenCats.add(low);
+              optCategories.push({ name: gName, isNew: false });
+            }
+          }
+          if (placement.category && !seenCats.has(placement.category.toLowerCase())) {
+            seenCats.add(placement.category.toLowerCase());
+            optCategories.push({ name: placement.category, isNew: true });
+          }
+          if (!seenCats.has("additional skills")) {
+            seenCats.add("additional skills");
+            optCategories.push({
+              name: "Additional Skills",
+              isNew: !existingGroupSet.has("additional skills"),
+            });
+          }
+          for (const optCat of optCategories) {
+            const opt = el("option", null, optCat.name);
+            opt.value = optCat.name;
+            if (optCat.name.toLowerCase() === placement.category.toLowerCase()) {
+              opt.selected = true;
+            }
+            sel.appendChild(opt);
+          }
+          const customOpt = el("option", null, "Custom category...");
+          customOpt.value = "__custom__";
+          sel.appendChild(customOpt);
+
+          const customInput = el("input", "ats-inline-xyz-input");
+          customInput.type = "text";
+          customInput.maxLength = 32;
+          customInput.placeholder = "New category name";
+          customInput.setAttribute("aria-label", `Custom category for ${placement.skill}`);
+          customInput.hidden = true;
+
+          const newBadge = el("span", "ats-inline-insert-new-badge", "New");
+          newBadge.hidden = !placement.is_new_category;
+
+          sel.addEventListener("change", () => {
+            if (sel.value === "__custom__") {
+              customInput.hidden = false;
+              customInput.value = placement.category;
+              customInput.focus();
+              return;
+            }
+            customInput.hidden = true;
+            const chosen = sel.value.trim() || "Additional Skills";
+            const isNew = !existingGroupSet.has(chosen.toLowerCase());
+            placement.category = chosen;
+            placement.is_new_category = isNew;
+            draftPlacements.set(placement.skill, placement);
+            newBadge.hidden = !isNew;
+          });
+
+          customInput.addEventListener("input", () => {
+            const typed = customInput.value.trim();
+            if (!typed) return;
+            const isNew = !existingGroupSet.has(typed.toLowerCase());
+            placement.category = typed;
+            placement.is_new_category = isNew;
+            draftPlacements.set(placement.skill, placement);
+            newBadge.hidden = !isNew;
+          });
+
+          catWrap.appendChild(sel);
+          catWrap.appendChild(customInput);
+          catWrap.appendChild(newBadge);
+          row.appendChild(catWrap);
+          previewList.appendChild(row);
+        }
+      };
+
+      for (const skill of optInSkillsList) {
+        const chipLabel = el("label", "ats-inline-insert-chip");
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = false;
+        cb.value = skill;
+        cb.addEventListener("change", () => {
+          if (cb.checked) {
+            selectedSkills.add(skill);
+            chipLabel.classList.add("is-selected");
+          } else {
+            selectedSkills.delete(skill);
+            draftPlacements.delete(skill);
+            chipLabel.classList.remove("is-selected");
+          }
+          placeAiBtn.disabled = placeInFlight || selectedSkills.size === 0;
+          renderPlacementPreview();
+        });
+        chipLabel.appendChild(cb);
+        chipLabel.appendChild(document.createTextNode(skill));
+        chipsWrap.appendChild(chipLabel);
+      }
+
+      const finishPlaceOp = () => {
+        stopTimer(placeTimerId);
+        placeTimerId = null;
+        if (placeController) {
+          activeControllers.delete(placeController);
+          placeController = null;
+        }
+        placeInFlight = false;
+        placeCancelBtn.hidden = true;
+        placeTimerEl.hidden = true;
+        placeAiBtn.disabled = selectedSkills.size === 0;
+      };
+
+      placeCancelBtn.addEventListener("click", () => {
+        if (placeController) placeController.abort();
+      });
+
+      placeAiBtn.addEventListener("click", async () => {
+        const chosenSkills = Array.from(selectedSkills);
+        if (placeInFlight || chosenSkills.length === 0) return;
+
+        const applyFallbackPlacements = () => {
+          const fallbackCat = existingGroupNames[0] || "Additional Skills";
+          const isNew = !existingGroupSet.has(fallbackCat.toLowerCase());
+          for (const sk of chosenSkills) {
+            if (!draftPlacements.has(sk)) {
+              draftPlacements.set(sk, {
+                skill: sk,
+                category: fallbackCat,
+                is_new_category: isNew,
+              });
+            }
+          }
+          renderPlacementPreview();
+        };
+
+        if (typeof fetch !== "function") {
+          applyFallbackPlacements();
+          setPlaceStatus("Placed locally — review and apply.", "done");
+          return;
+        }
+
+        placeInFlight = true;
+        placeAiBtn.disabled = true;
+        placeCancelBtn.hidden = false;
+        placeTimerId = startElapsedTimer(placeTimerEl);
+        setPlaceStatus("Placing skills in right categories...", "running");
+
+        placeController = typeof AbortController === "function" ? new AbortController() : null;
+        if (placeController) activeControllers.add(placeController);
+
+        try {
+          const fetchOpts = {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              skills: chosenSkills,
+              existing_groups: existingGroups,
+            }),
+          };
+          if (placeController) fetchOpts.signal = placeController.signal;
+
+          const resp = await fetch("/api/v1/studio/skills/place", fetchOpts);
+          if (!resp.ok) {
+            applyFallbackPlacements();
+            setPlaceStatus("Placed with default categories — review below.", "done");
+            return;
+          }
+          const data = await resp.json().catch(() => null);
+          const placements = data && Array.isArray(data.placements) ? data.placements : [];
+          if (placements.length === 0) {
+            applyFallbackPlacements();
+            setPlaceStatus("Placed with default categories — review below.", "done");
+            return;
+          }
+          for (const p of placements) {
+            if (!p || typeof p.skill !== "string" || typeof p.category !== "string") continue;
+            const sk = p.skill.trim();
+            const cat = p.category.trim();
+            if (!sk || !cat) continue;
+            draftPlacements.set(sk, {
+              skill: sk,
+              category: cat,
+              is_new_category: Boolean(p.is_new_category),
+            });
+          }
+          renderPlacementPreview();
+          setPlaceStatus(
+            data && data.source === "freeai"
+              ? "Categorized with AI — review and apply."
+              : "Categorized — review and apply.",
+            "done"
+          );
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            setPlaceStatus("Skill placement cancelled.", "");
+          } else {
+            applyFallbackPlacements();
+            setPlaceStatus("Placed locally — review and apply.", "done");
+          }
+        } finally {
+          finishPlaceOp();
+        }
+      });
+
+      applyCategoriesBtn.addEventListener("click", () => {
+        const placementsToApply = [];
+        for (const sk of selectedSkills) {
+          const p = draftPlacements.get(sk);
+          if (p && p.category && p.category.trim()) {
+            placementsToApply.push({
+              skill: p.skill,
+              category: p.category.trim(),
+              is_new_category: Boolean(p.is_new_category),
+            });
+          }
+        }
+        if (placementsToApply.length === 0) return;
+        if (
+          window.AtsFixStudio &&
+          typeof window.AtsFixStudio.applySkillPlacements === "function"
+        ) {
+          const appliedCount = window.AtsFixStudio.applySkillPlacements(
+            checkData,
+            placementsToApply
+          );
+          if (appliedCount > 0) {
+            isApplied = true;
+            setPlaceStatus(
+              `Applied ${pluralize(appliedCount, "skill")} to CV categories.`,
+              "done"
+            );
+            syncInsertCardBadge();
+          }
+        } else {
+          isApplied = true;
+          setPlaceStatus(
+            `Applied ${pluralize(placementsToApply.length, "skill")}.`,
+            "done"
+          );
+          syncInsertCardBadge();
+        }
+      });
+
+      insertPanel.appendChild(chipsWrap);
+      insertPanel.appendChild(placeActions);
+      insertPanel.appendChild(previewList);
+      insertPanel.appendChild(applyRow);
+
+      addSkillsToggle.addEventListener("click", () => {
+        const nextOpen = insertPanel.hidden;
+        insertPanel.hidden = !nextOpen;
+        addSkillsToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+        if (nextOpen) {
+          activateItem(item.id, { scrollPaper: true, scrollRail: false });
+        }
+      });
+
+      syncInsertCardBadge();
+      rail.appendChild(insertArticle);
+      noteElByItemId.set(item.id, insertArticle);
+      noteEls.push(insertArticle);
+      continue;
+    }
     if (!isEditCard) {
       const noteBtn = el("button", `ats-cvp-note ats-cvp-note--${item.badgeTone}`);
       noteBtn.type = "button";
@@ -1634,6 +2391,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       activateItem(item.id, { scrollPaper: true, scrollRail: false });
     });
     article.appendChild(navBtn);
+
+    const missingBadge = el("span", "ats-inline-missing-badge");
+    missingBadge.hidden = true;
+    article.appendChild(missingBadge);
 
     // Applied replacement preview block
     const appliedPreview = el("div", "ats-inline-applied-preview");
@@ -1754,7 +2515,37 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     };
     cardSyncCallbacks.push(syncCardStatus);
 
+    let openEditorXyzInputs = null;
+    let openEditorTargetKey = () => getActivePromptKey();
+
+    const syncCardXyzMeta = () => {
+      const key = getActivePromptKey();
+      const editedText = getCurrentEditedText();
+      const remaining = key && !editedText ? getRemainingMissingFields(key) : [];
+      if (remaining.length > 0) {
+        missingBadge.textContent = formatMissingBadgeText(remaining);
+        missingBadge.hidden = false;
+      } else {
+        missingBadge.textContent = "";
+        missingBadge.hidden = true;
+      }
+      if (openEditorXyzInputs) {
+        const activeKey = openEditorTargetKey();
+        const draft = activeKey ? xyzDraftByPromptId.get(activeKey) : null;
+        if (draft) {
+          for (const fk of ["x", "y", "z"]) {
+            if (openEditorXyzInputs[fk] && !openEditorXyzInputs[fk].value.trim() && draft[fk]) {
+              openEditorXyzInputs[fk].value = draft[fk];
+            }
+          }
+        }
+      }
+    };
+    cardXyzSyncCallbacks.push(syncCardXyzMeta);
+    cardSyncCallbacks.push(syncCardXyzMeta);
+
     const closeThisEditor = ({ restoreFocus = false } = {}) => {
+      openEditorXyzInputs = null;
       clearNode(editorHost);
       editorHost.hidden = true;
       article.classList.remove("is-editing");
@@ -1921,6 +2712,15 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         inp.addEventListener("input", () => {
           clearDirtyWarnings();
           clearXyzFieldError(f.key);
+          if (draftTargetId) {
+            const prev = xyzDraftByPromptId.get(draftTargetId) || { x: "", y: "", z: "" };
+            xyzDraftByPromptId.set(draftTargetId, {
+              ...prev,
+              [f.key]: inp.value,
+            });
+            syncCardXyzMeta();
+            updateBatchReadyState();
+          }
         });
         xyzInputs[f.key] = inp;
         xyzErrors[f.key] = errEl;
@@ -1929,6 +2729,21 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         row.appendChild(errEl);
         xyzBox.appendChild(row);
       }
+
+      const prefillXyzInputsForKey = (key) => {
+        const stored = key ? xyzDraftByPromptId.get(key) || extractedXyzByPromptId.get(key) : null;
+        xyzInputs.x.value = stored && typeof stored.x === "string" ? stored.x : "";
+        xyzInputs.y.value = stored && typeof stored.y === "string" ? stored.y : "";
+        xyzInputs.z.value = stored && typeof stored.z === "string" ? stored.z : "";
+      };
+      prefillXyzInputsForKey(draftTargetId);
+      const initialXyzSnapshot = {
+        x: xyzInputs.x.value,
+        y: xyzInputs.y.value,
+        z: xyzInputs.z.value,
+      };
+      openEditorXyzInputs = xyzInputs;
+      openEditorTargetKey = () => draftTargetId;
 
       const xyzFooter = el("div", "ats-inline-xyz-footer");
       const formatXyzBtn = el("button", "ats-inline-xyz-format-btn", "Format XYZ Draft");
@@ -1961,11 +2776,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       editorPanel.appendChild(editorActions);
 
       const hasXyzInput = () =>
-        Boolean(
-          xyzInputs.x.value.trim() ||
-            xyzInputs.y.value.trim() ||
-            xyzInputs.z.value.trim()
-        );
+        xyzInputs.x.value !== initialXyzSnapshot.x ||
+        xyzInputs.y.value !== initialXyzSnapshot.y ||
+        xyzInputs.z.value !== initialXyzSnapshot.z;
 
       const isDraftDirty = () =>
         textarea.value !== initialDraftValue ||
@@ -1999,6 +2812,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           draftTargetId = candidateSelect.value || null;
           currentCandidateBaseValue = loadInitialValueForKey(draftTargetId);
           textarea.value = currentCandidateBaseValue;
+          prefillXyzInputsForKey(draftTargetId);
+          initialXyzSnapshot.x = xyzInputs.x.value;
+          initialXyzSnapshot.y = xyzInputs.y.value;
+          initialXyzSnapshot.z = xyzInputs.z.value;
           clearDirtyWarnings();
           validateDraft();
         });
@@ -2180,6 +2997,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
       activeInlineEditor = {
         itemId: item.id,
+        promptId: draftTargetId,
         isDirty: isDraftDirty,
         showDirtyWarning: () => {
           dirtyWarn.hidden = false;
@@ -2240,6 +3058,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     });
 
     syncCardStatus();
+    syncCardXyzMeta();
     rail.appendChild(article);
     noteElByItemId.set(item.id, article);
     noteEls.push(article);
@@ -2302,6 +3121,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     }
 
     let visibleNotes = 0;
+    if (batchXyzBar) {
+      batchXyzBar.hidden = mode === "good";
+    }
     for (const note of noteEls) {
       const sev = note.dataset.severity;
       const hide =
@@ -2368,6 +3190,18 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     document.addEventListener("ats-studio-state-change", onStudioStateChange);
     activePreviewStudioCleanup = () => {
       document.removeEventListener("ats-studio-state-change", onStudioStateChange);
+      for (const ctrl of activeControllers) {
+        try {
+          ctrl.abort();
+        } catch (_err) {
+          // ignore abort errors during teardown
+        }
+      }
+      activeControllers.clear();
+      for (const tid of activeTimers) {
+        clearInterval(tid);
+      }
+      activeTimers.clear();
     };
   }
 

@@ -195,6 +195,49 @@
     return session.skippedPrompts.has(id);
   }
 
+  function applySkillPlacements(checkData, placements) {
+    const session = getSession(checkData);
+    if (!session || !Array.isArray(placements)) return 0;
+    const applied = [];
+    for (const p of placements) {
+      if (!p || typeof p.skill !== "string" || typeof p.category !== "string") continue;
+      const skill = p.skill.trim();
+      const category = p.category.trim();
+      if (!skill || !category) continue;
+      const entry = {
+        skill,
+        category,
+        is_new_category: Boolean(p.is_new_category),
+      };
+      session.selectedSkills.add(skill);
+      session.skillPlacements.set(skill, entry);
+      applied.push(entry);
+    }
+    if (applied.length === 0) return 0;
+    session.version += 1;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    dispatchStudioStateChange(checkData, { type: "skill-placements", placements: applied });
+    return applied.length;
+  }
+
+  function getAppliedSkillPlacements(checkData) {
+    const session = getSession(checkData);
+    if (!session) return [];
+    const out = [];
+    for (const skill of session.selectedSkills) {
+      const p = session.skillPlacements.get(skill);
+      if (p && typeof p.category === "string" && p.category.trim()) {
+        out.push({
+          skill: p.skill,
+          category: p.category,
+          is_new_category: Boolean(p.is_new_category),
+        });
+      }
+    }
+    return out;
+  }
+
   function cleanXyzSegment(val) {
     if (val === undefined || val === null) return "";
     return String(val)
@@ -1680,6 +1723,8 @@
     undoMetricEdit,
     skipMetricPrompt,
     isPromptSkipped,
+    applySkillPlacements,
+    getAppliedSkillPlacements,
     formatXyzBullet,
     formatXyzBulletDetailed,
   };

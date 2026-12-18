@@ -1,0 +1,169 @@
+{
+  "version": "v1",
+  "optimizer": "dspy.BootstrapFewShot",
+  "sha256": "025781fab3865da0074d4e12604fe9d6fffc8738610ecc256dba8af1a85c2058",
+  "tasks": {
+    "xyz_extract": {
+      "instructions": "Extract verbatim X (accomplishment), Y (measured outcome), and Z (method) spans from each CV bullet. Never paraphrase or invent Y; if a span is absent, set it to empty string and include its key in missing. Return JSON: {\"items\": [{\"id\", \"x\", \"y\", \"z\", \"missing\"}]}.",
+      "demos": [
+        {
+          "input": [
+            {
+              "id": "b1",
+              "bullet": "Reduced API p95 latency by 38% by adding Redis read-through caching"
+            }
+          ],
+          "output": {
+            "items": [
+              {
+                "id": "b1",
+                "x": "Reduced API p95 latency",
+                "y": "38%",
+                "z": "adding Redis read-through caching",
+                "missing": []
+              }
+            ]
+          }
+        },
+        {
+          "input": [
+            {
+              "id": "b2",
+              "bullet": "Built an automated onboarding checklist in Notion for new engineers"
+            }
+          ],
+          "output": {
+            "items": [
+              {
+                "id": "b2",
+                "x": "Built an automated onboarding checklist in Notion for new engineers",
+                "y": "",
+                "z": "",
+                "missing": [
+                  "y",
+                  "z"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "xyz_rewrite": {
+      "instructions": "Rewrite each bullet in concise Google XYZ format (<= 280 chars, single sentence). Preserve confirmed metrics, units, and currencies verbatim. Never add ungrounded numbers, placeholders, or inflated seniority/scope. Return JSON: {\"items\": [{\"id\", \"bullet\"}]}.",
+      "demos": [
+        {
+          "input": [
+            {
+              "id": "b1",
+              "source_bullet": "Cut AWS spend on staging clusters",
+              "x": "Cut AWS spend on staging clusters",
+              "y": "$1,400/month",
+              "z": "rightsizing EC2 instances"
+            }
+          ],
+          "output": {
+            "items": [
+              {
+                "id": "b1",
+                "bullet": "Cut AWS spend on staging clusters by $1,400/month by rightsizing EC2 instances."
+              }
+            ]
+          }
+        },
+        {
+          "input": [
+            {
+              "id": "b2",
+              "source_bullet": "Built an automated onboarding checklist in Notion",
+              "x": "Built an automated onboarding checklist in Notion",
+              "y": "",
+              "z": "standardizing setup steps"
+            }
+          ],
+          "output": {
+            "items": [
+              {
+                "id": "b2",
+                "bullet": "Built an automated onboarding checklist in Notion by standardizing setup steps."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "skills_place": {
+      "instructions": "Place each skill into the best matching existing category (is_new_category: false), or create a clean new category (<= 32 chars, e.g. 'Soft Skills & Collaboration', 'Workflow Automation', 'Databases & Vector Stores'; is_new_category: true) only when no existing category fits. Return JSON: {\"placements\": [{\"skill\", \"category\", \"is_new_category\"}]}.",
+      "demos": [
+        {
+          "input": {
+            "skills": [
+              "PostgreSQL",
+              "n8n",
+              "Stakeholder Alignment"
+            ],
+            "existing_groups": [
+              {
+                "category": "Databases & Vector Stores",
+                "items": [
+                  "Redis",
+                  "Qdrant"
+                ]
+              }
+            ]
+          },
+          "output": {
+            "placements": [
+              {
+                "skill": "PostgreSQL",
+                "category": "Databases & Vector Stores",
+                "is_new_category": false
+              },
+              {
+                "skill": "n8n",
+                "category": "Workflow Automation",
+                "is_new_category": true
+              },
+              {
+                "skill": "Stakeholder Alignment",
+                "category": "Soft Skills & Collaboration",
+                "is_new_category": true
+              }
+            ]
+          }
+        },
+        {
+          "input": {
+            "skills": [
+              "Make",
+              "FastAPI"
+            ],
+            "existing_groups": [
+              {
+                "category": "Backend",
+                "items": [
+                  "Python",
+                  "Django"
+                ]
+              }
+            ]
+          },
+          "output": {
+            "placements": [
+              {
+                "skill": "Make",
+                "category": "Workflow Automation",
+                "is_new_category": true
+              },
+              {
+                "skill": "FastAPI",
+                "category": "Backend",
+                "is_new_category": false
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

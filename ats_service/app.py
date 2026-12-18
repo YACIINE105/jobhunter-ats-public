@@ -34,10 +34,13 @@ from ats_service.cv_ast import MAX_PAYLOAD_BYTES, BuildPdfRequest, extract_cv_as
 from ats_service.cv_preview import bind_preview_metric_prompts, build_cv_preview
 from ats_service.freeai_client import (
     clean_target_role,
+    extract_xyz_batch_with_freeai,
     format_xyz_with_freeai,
     is_freeai_enabled,
     place_skills_with_freeai,
     refine_target_role_with_freeai,
+    rewrite_xyz_batch_with_freeai,
+    strip_pii_and_control,
 )
 from ats_service.pdf_builder import PdfBuildError, build_and_verify_pdf_sandboxed
 from jh_core.file_sandbox import MAX_UPLOAD_BYTES, SandboxRejectionError, parse_cv_sandboxed
@@ -1008,6 +1011,112 @@ async def studio_xyz(request: Request, payload: StudioXyzRequest) -> JSONRespons
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+_MAX_XYZ_BATCH_BYTES = 64 * 1024  # 64 KiB
+_MAX_XYZ_BATCH_ITEMS = 32
+
+
+class StudioXyzExtractItem(BaseModel):
+    id: str = ""
+    bullet: str = ""
+
+
+class StudioXyzExtractRequest(BaseModel):
+    bullets: list[StudioXyzExtractItem] = Field(default_factory=list, max_length=_MAX_XYZ_BATCH_ITEMS)
+
+
+class StudioXyzRewriteItem(BaseModel):
+    id: str = ""
+    source_bullet: str = ""
+    x: str = ""
+    y: str = ""
+    z: str = ""
+
+
+class StudioXyzRewriteRequest(BaseModel):
+    items: list[StudioXyzRewriteItem] = Field(default_factory=list, max_length=_MAX_XYZ_BATCH_ITEMS)
+
+
+async def _read_xyz_batch_json(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    raw = await request.body()
+    if len(raw) > _MAX_XYZ_BATCH_BYTES:
+        return None, JSONResponse(
+            status_code=413,
+            content={
+                "error": True,
+                "code": "ERR_PAYLOAD_TOO_LARGE",
+                "message": "Request body exceeds 64 KiB limit.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        data = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_INVALID_JSON",
+                "message": "Invalid JSON payload.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    if not isinstance(data, dict):
+        return None, JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_INVALID_PAYLOAD",
+                "message": "JSON body must be an object.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    return data, None
+
+
+@app.post("/api/v1/studio/xyz/extract")
+async def studio_xyz_extract(request: Request) -> JSONResponse:
+    limited = _check_ai_rate_limit(request)
+    if limited is not None:
+        return limited
+    data, err = await _read_xyz_batch_json(request)
+    if err is not None:
+        return err
+    try:
+        payload = StudioXyzExtractRequest.model_validate(data)
+    except ValidationError as exc:
+        msg = strip_pii_and_control(str(exc.errors()[0].get("msg", "Invalid bullets payload.")))[:160]
+        return JSONResponse(
+            status_code=422,
+            content={"error": True, "code": "ERR_INVALID_PAYLOAD", "message": msg},
+            headers={"Cache-Control": "no-store"},
+        )
+    bullets = [b.model_dump(mode="python") for b in payload.bullets]
+    result = await extract_xyz_batch_with_freeai(bullets)
+    return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/studio/xyz/rewrite")
+async def studio_xyz_rewrite(request: Request) -> JSONResponse:
+    limited = _check_ai_rate_limit(request)
+    if limited is not None:
+        return limited
+    data, err = await _read_xyz_batch_json(request)
+    if err is not None:
+        return err
+    try:
+        payload = StudioXyzRewriteRequest.model_validate(data)
+    except ValidationError as exc:
+        msg = strip_pii_and_control(str(exc.errors()[0].get("msg", "Invalid rewrite items payload.")))[:160]
+        return JSONResponse(
+            status_code=422,
+            content={"error": True, "code": "ERR_INVALID_PAYLOAD", "message": msg},
+            headers={"Cache-Control": "no-store"},
+        )
+    items = [it.model_dump(mode="python") for it in payload.items]
+    result = await rewrite_xyz_batch_with_freeai(items)
+    return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
 
 
 class WaitlistRequest(BaseModel):

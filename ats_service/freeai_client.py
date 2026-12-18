@@ -10,6 +10,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -21,12 +22,15 @@ __all__ = [
     "MAX_FREEAI_EXPIRES_AT",
     "SKILL_GROUP_HINTS",
     "clean_target_role",
+    "extract_xyz_batch_with_freeai",
+    "extract_xyz_deterministic",
     "format_xyz_deterministic",
     "format_xyz_with_freeai",
     "is_freeai_enabled",
     "place_skills_deterministic",
     "place_skills_with_freeai",
     "refine_target_role_with_freeai",
+    "rewrite_xyz_batch_with_freeai",
     "strip_pii_and_control",
     "verify_xyz_rewrite",
 ]
@@ -39,11 +43,12 @@ DEFAULT_FREEAI_BASE_URL = "https://www.freeai.com/api/v1"
 DEFAULT_FREEAI_MODEL = "auto/coding:free"
 MAX_FREEAI_EXPIRES_AT = datetime(2027, 1, 18, 0, 0, 0, tzinfo=timezone.utc)
 
-_CONNECT_TIMEOUT_S = 1.0
-_READ_TIMEOUT_S = 3.5
+_CONNECT_TIMEOUT_S = 3.0
+_READ_TIMEOUT_S = 42.0
 _WRITE_TIMEOUT_S = 2.0
 _POOL_TIMEOUT_S = 1.0
-_MAX_RESPONSE_BYTES = 32 * 1024  # 32 KiB
+_TOTAL_TIMEOUT_S = 48.0
+_MAX_RESPONSE_BYTES = 64 * 1024  # 64 KiB
 _SEM_ACQUIRE_TIMEOUT_S = 0.1  # 100ms
 
 _FREEAI_SEM = asyncio.Semaphore(2)
@@ -52,6 +57,9 @@ _MAX_SKILLS_TO_PLACE = 8
 _MAX_CATEGORY_LEN = 32
 _MAX_XYZ_LEN = 280
 _MAX_ROLE_LEN = 80
+_MAX_BATCH_ITEMS = 32
+
+_XYZ_PROMPTS_PATH = Path(__file__).resolve().parent / "prompts" / "ats_xyz_v1.json"
 
 # ---------------------------------------------------------------------------
 # PII & Control-Char Stripping
@@ -121,13 +129,133 @@ def is_freeai_enabled(now: datetime | None = None) -> bool:
     return current.astimezone(timezone.utc) < cfg["expires_at"]
 
 
+def _parse_json_content(content: str | None) -> dict[str, Any] | None:
+    if not isinstance(content, str) or not content.strip():
+        return None
+    cleaned = _CODE_FENCE_RE.sub("", content.strip()).strip()
+    parsed = json.loads(cleaned)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_non_stream_content(raw_bytes: bytes) -> str | None:
+    data = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    msg = first.get("message") if isinstance(first, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return content if isinstance(content, str) else None
+
+
+def _consume_sse_line(line: str, content_parts: list[str]) -> tuple[bool, bool]:
+    """Process one SSE line. Returns (saw_data_frame, reached_done)."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+        return False, False
+    payload = stripped[5:].strip()
+    if not payload:
+        return True, False
+    if payload == "[DONE]":
+        return True, True
+    try:
+        chunk_obj = json.loads(payload)
+    except json.JSONDecodeError:
+        return True, False
+    if not isinstance(chunk_obj, dict):
+        return True, False
+    choices = chunk_obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return True, False
+    first = choices[0]
+    if not isinstance(first, dict):
+        return True, False
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return True, False
+    # Explicitly skip reasoning/reasoning_details chunks and accumulate ONLY delta.content.
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        content_parts.append(content)
+    return True, False
+
+
+async def _stream_freeai_request(
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+) -> dict[str, Any] | None:
+    timeout = httpx.Timeout(
+        connect=_CONNECT_TIMEOUT_S,
+        read=_READ_TIMEOUT_S,
+        write=_WRITE_TIMEOUT_S,
+        pool=_POOL_TIMEOUT_S,
+    )
+    transport = httpx.AsyncHTTPTransport(retries=0)
+    async with httpx.AsyncClient(timeout=timeout, transport=transport, follow_redirects=False) as client:
+        async with client.stream("POST", url, headers=headers, json=body) as resp:
+            if resp.status_code != 200:
+                return None
+            content_length = resp.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > _MAX_RESPONSE_BYTES:
+                        return None
+                except ValueError:
+                    return None
+
+            content_type = (resp.headers.get("content-type") or "").lower()
+            if "application/json" in content_type:
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_RESPONSE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                return _parse_json_content(_extract_non_stream_content(b"".join(chunks)))
+
+            raw_chunks: list[bytes] = []
+            content_parts: list[str] = []
+            line_buf = ""
+            total = 0
+            saw_sse = False
+            done = False
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > _MAX_RESPONSE_BYTES:
+                    return None
+                raw_chunks.append(chunk)
+                line_buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in line_buf:
+                    line, line_buf = line_buf.split("\n", 1)
+                    is_data, is_done = _consume_sse_line(line, content_parts)
+                    if is_data:
+                        saw_sse = True
+                    if is_done:
+                        done = True
+                        break
+                if done:
+                    break
+            if not done and line_buf.strip():
+                is_data, _ = _consume_sse_line(line_buf, content_parts)
+                if is_data:
+                    saw_sse = True
+
+            if saw_sse:
+                return _parse_json_content("".join(content_parts))
+            return _parse_json_content(_extract_non_stream_content(b"".join(raw_chunks)))
+
+
 async def _call_freeai_json(
     system_prompt: str,
     user_payload: dict[str, Any],
     *,
     max_tokens: int = 320,
 ) -> dict[str, Any] | None:
-    """Call FreeAI chat completions with strict timeouts, 32 KiB cap, 0 retries, no tools."""
+    """Call FreeAI chat completions via SSE streaming with 64 KiB cap, 0 retries, <=48s total."""
     if not is_freeai_enabled():
         return None
     cfg = _get_freeai_config()
@@ -143,6 +271,7 @@ async def _call_freeai_json(
             "model": cfg["model"],
             "temperature": 0.0,
             "max_tokens": max_tokens,
+            "stream": True,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -152,45 +281,12 @@ async def _call_freeai_json(
         headers = {
             "Authorization": f"Bearer {cfg['api_key']}",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream, application/json",
         }
-        timeout = httpx.Timeout(
-            connect=_CONNECT_TIMEOUT_S,
-            read=_READ_TIMEOUT_S,
-            write=_WRITE_TIMEOUT_S,
-            pool=_POOL_TIMEOUT_S,
+        return await asyncio.wait_for(
+            _stream_freeai_request(url, headers, body),
+            timeout=_TOTAL_TIMEOUT_S,
         )
-        transport = httpx.AsyncHTTPTransport(retries=0)
-        async with httpx.AsyncClient(timeout=timeout, transport=transport, follow_redirects=False) as client:
-            async with client.stream("POST", url, headers=headers, json=body) as resp:
-                if resp.status_code != 200:
-                    return None
-                content_length = resp.headers.get("content-length")
-                if content_length is not None:
-                    try:
-                        if int(content_length) > _MAX_RESPONSE_BYTES:
-                            return None
-                    except ValueError:
-                        return None
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > _MAX_RESPONSE_BYTES:
-                        return None
-                    chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
-        data = json.loads(raw_bytes.decode("utf-8", errors="strict"))
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices:
-            return None
-        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            return None
-        cleaned = _CODE_FENCE_RE.sub("", content.strip()).strip()
-        parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
     finally:
@@ -662,7 +758,23 @@ _PLACEHOLDER_RE = re.compile(
 _METRIC_TOKEN_RE = re.compile(
     r"(?P<prefix>[$€£])?"
     r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"(?P<suffix>\s*(?:%|x\b|k\b|m\b|b\b|\+))?",
+    r"(?P<suffix>\s*(?:%|tb\b|gb\b|ms\b|s\b|x\b|k\b|m\b|b\b|\+))?",
+    re.I,
+)
+_REAL_METRIC_RE = re.compile(
+    r"(?:[$€£]\s*\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|tb\b|gb\b|ms\b|s\b|x\b|k\b|m\b|b\b|\+))",
+    re.I,
+)
+_REDUCE_POLARITY_RE = re.compile(
+    r"\b(?:reduced|reduction|cut|decreased|decrease|lowered|lower|dropped|saved|eliminated|fell|down)\b",
+    re.I,
+)
+_INCREASE_POLARITY_RE = re.compile(
+    r"\b(?:increased|increase|grew|growth|raised|expanded|doubled|tripled|rose|up|higher)\b",
+    re.I,
+)
+_DET_METHOD_SPLIT_RE = re.compile(
+    r"\s+(?:by|via|using|through|with)\s+(?!\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|tb\b|gb\b|ms\b|s\b|x\b|k\b|m\b|b\b|\+)|[$€£]\s*\d)",
     re.I,
 )
 _INFLATION_TERMS: tuple[str, ...] = (
@@ -750,6 +862,15 @@ def verify_xyz_rewrite(
         if pattern.search(cand) and not pattern.search(allowed_text):
             return False, f"scope_inflation:{term}"
 
+    allowed_reduce = bool(_REDUCE_POLARITY_RE.search(allowed_text))
+    allowed_increase = bool(_INCREASE_POLARITY_RE.search(allowed_text))
+    cand_reduce = bool(_REDUCE_POLARITY_RE.search(cand))
+    cand_increase = bool(_INCREASE_POLARITY_RE.search(cand))
+    if allowed_reduce and not allowed_increase and cand_increase and not cand_reduce:
+        return False, "polarity_mismatch"
+    if allowed_increase and not allowed_reduce and cand_reduce and not cand_increase:
+        return False, "polarity_mismatch"
+
     return True, "ok"
 
 
@@ -828,3 +949,217 @@ async def format_xyz_with_freeai(
         return det_result
 
     return {"bullet": candidate, "source": "freeai", "verified": True}
+
+
+# ---------------------------------------------------------------------------
+# 5. Batch XYZ Extract & Rewrite (Prompt-Backed with Server Verification)
+# ---------------------------------------------------------------------------
+
+_DEFAULT_XYZ_EXTRACT_PROMPT = (
+    "Extract verbatim X (accomplishment), Y (measured outcome), and Z (method) spans from each CV bullet. "
+    "Never paraphrase or invent Y; if a span is absent, set it to empty string and include its key in missing. "
+    "Return JSON: {\"items\": [{\"id\", \"x\", \"y\", \"z\", \"missing\"}]}."
+)
+_DEFAULT_XYZ_REWRITE_PROMPT = (
+    "Rewrite each bullet in concise Google XYZ format (<= 280 chars, single sentence). "
+    "Preserve confirmed metrics, units, and currencies verbatim. Never add ungrounded numbers, placeholders, "
+    "or inflated seniority/scope. Return JSON: {\"items\": [{\"id\", \"bullet\"}]}."
+)
+
+
+def _load_xyz_prompt(task: str, fallback: str) -> str:
+    """Load task instructions (+ compact few-shot demos) from ats_xyz_v1.json, with fallback."""
+    try:
+        data = json.loads(_XYZ_PROMPTS_PATH.read_text(encoding="utf-8"))
+        task_cfg = data.get("tasks", {}).get(task)
+        if not isinstance(task_cfg, dict):
+            return fallback
+        instructions = task_cfg.get("instructions")
+        if not isinstance(instructions, str) or not instructions.strip():
+            return fallback
+        demos = task_cfg.get("demos")
+        if isinstance(demos, list) and demos:
+            compact = json.dumps(demos[:2], ensure_ascii=False)
+            return f"{instructions.strip()}\nExamples: {compact}"
+        return instructions.strip()
+    except Exception:
+        return fallback
+
+
+def _recompute_missing(x: str, y: str, z: str, bullet: str) -> list[str]:
+    missing: list[str] = []
+    if not (x or "").strip():
+        missing.append("x")
+    if not (y or "").strip() or not _REAL_METRIC_RE.search(y) or not _REAL_METRIC_RE.search(bullet or ""):
+        missing.append("y")
+    if not (z or "").strip():
+        missing.append("z")
+    return missing
+
+
+def _extract_single_xyz_det(item_id: str, raw_bullet: str) -> dict[str, Any]:
+    bullet = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", str(raw_bullet or ""))).strip().lstrip("-•* ").rstrip(".;")
+    if not bullet:
+        return {"id": item_id, "x": "", "y": "", "z": "", "missing": ["x", "y", "z"], "source": "deterministic"}
+
+    metric_match = _REAL_METRIC_RE.search(bullet)
+    y = metric_match.group(0).strip() if metric_match else ""
+
+    z = ""
+    x = bullet
+    parts = _DET_METHOD_SPLIT_RE.split(bullet, maxsplit=1)
+    if len(parts) == 2:
+        left, right = parts[0].strip(" ,;"), parts[1].strip(" ,;.")
+        if left and right:
+            x = left
+            z = right
+
+    if y:
+        # Trim trailing "by <metric>" from x when y is already captured separately.
+        x = re.sub(rf"\s+by\s+{re.escape(y)}\s*$", "", x, flags=re.I).strip(" ,;")
+
+    missing = _recompute_missing(x, y, z, bullet)
+    return {"id": item_id, "x": x, "y": y, "z": z, "missing": missing, "source": "deterministic"}
+
+
+def extract_xyz_deterministic(bullets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Deterministically extract X/Y/Z spans and server-computed missing fields for up to 32 bullets."""
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate((bullets or [])[:_MAX_BATCH_ITEMS]):
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") if entry.get("id") is not None else idx).strip() or str(idx)
+        raw_bullet = str(entry.get("bullet") or "")
+        out.append(_extract_single_xyz_det(item_id, raw_bullet))
+    return {"items": out, "source": "deterministic"}
+
+
+async def extract_xyz_batch_with_freeai(bullets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Extract X/Y/Z spans for up to 32 bullets via FreeAI with deterministic fallback."""
+    det = extract_xyz_deterministic(bullets)
+    if not det["items"] or not is_freeai_enabled():
+        return det
+
+    raw_bullets = []
+    by_id_raw: dict[str, str] = {}
+    for idx, entry in enumerate((bullets or [])[:_MAX_BATCH_ITEMS]):
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") if entry.get("id") is not None else idx).strip() or str(idx)
+        cleaned = strip_pii_and_control(str(entry.get("bullet") or ""))[:400]
+        raw_bullets.append({"id": item_id, "bullet": cleaned})
+        by_id_raw[item_id] = cleaned
+
+    system_prompt = _load_xyz_prompt("xyz_extract", _DEFAULT_XYZ_EXTRACT_PROMPT)
+    max_tokens = min(2048, 120 * len(raw_bullets) + 160)
+    resp = await _call_freeai_json(system_prompt, {"bullets": raw_bullets}, max_tokens=max_tokens)
+    if not resp or not isinstance(resp.get("items"), list):
+        return det
+
+    by_id_llm: dict[str, dict[str, Any]] = {}
+    for entry in resp["items"]:
+        if isinstance(entry, dict):
+            eid = str(entry.get("id") or "").strip()
+            if eid:
+                by_id_llm[eid] = entry
+
+    merged: list[dict[str, Any]] = []
+    freeai_count = 0
+    for det_row in det["items"]:
+        eid = det_row["id"]
+        llm_row = by_id_llm.get(eid)
+        if not llm_row:
+            merged.append(det_row)
+            continue
+        src_bullet = by_id_raw.get(eid, "")
+        x = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", str(llm_row.get("x") or ""))).strip()
+        y = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", str(llm_row.get("y") or ""))).strip()
+        z = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", str(llm_row.get("z") or ""))).strip()
+        # Never allow an invented metric in y when the bullet has none.
+        if y and not _REAL_METRIC_RE.search(src_bullet):
+            y = ""
+        missing = _recompute_missing(x, y, z, src_bullet)
+        merged.append({"id": eid, "x": x, "y": y, "z": z, "missing": missing, "source": "freeai"})
+        freeai_count += 1
+
+    if freeai_count == 0:
+        top_source = "deterministic"
+    elif freeai_count == len(merged):
+        top_source = "freeai"
+    else:
+        top_source = "mixed"
+    return {"items": merged, "source": top_source}
+
+
+async def rewrite_xyz_batch_with_freeai(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rewrite up to 32 XYZ items via FreeAI, verifying each row with deterministic fallback."""
+    normalized: list[dict[str, str]] = []
+    det_rows: list[dict[str, Any]] = []
+    for idx, entry in enumerate((items or [])[:_MAX_BATCH_ITEMS]):
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") if entry.get("id") is not None else idx).strip() or str(idx)
+        src = str(entry.get("source_bullet") or "")
+        x = str(entry.get("x") or "")
+        y = str(entry.get("y") or "")
+        z = str(entry.get("z") or "")
+        normalized.append({"id": item_id, "source_bullet": src, "x": x, "y": y, "z": z})
+        det_bullet = format_xyz_deterministic(src, x, y, z)
+        det_ok, det_reason = verify_xyz_rewrite(src, x, y, z, det_bullet)
+        det_rows.append({
+            "id": item_id,
+            "bullet": det_bullet,
+            "verified": det_ok,
+            "source": "deterministic",
+            "reason": det_reason,
+        })
+
+    if not normalized or not is_freeai_enabled():
+        return {"items": det_rows, "source": "deterministic"}
+
+    sanitized_items = [
+        {
+            "id": r["id"],
+            "source_bullet": strip_pii_and_control(r["source_bullet"])[:400],
+            "x": strip_pii_and_control(r["x"])[:200],
+            "y": strip_pii_and_control(r["y"])[:200],
+            "z": strip_pii_and_control(r["z"])[:200],
+        }
+        for r in normalized
+    ]
+    system_prompt = _load_xyz_prompt("xyz_rewrite", _DEFAULT_XYZ_REWRITE_PROMPT)
+    max_tokens = min(2048, 120 * len(sanitized_items) + 160)
+    resp = await _call_freeai_json(system_prompt, {"items": sanitized_items}, max_tokens=max_tokens)
+    if not resp or not isinstance(resp.get("items"), list):
+        return {"items": det_rows, "source": "deterministic"}
+
+    by_id_llm: dict[str, str] = {}
+    for entry in resp["items"]:
+        if isinstance(entry, dict) and isinstance(entry.get("bullet"), str):
+            eid = str(entry.get("id") or "").strip()
+            if eid:
+                by_id_llm[eid] = entry["bullet"]
+
+    merged: list[dict[str, Any]] = []
+    freeai_count = 0
+    for raw, det_row in zip(normalized, det_rows, strict=True):
+        eid = raw["id"]
+        llm_bullet = by_id_llm.get(eid)
+        if llm_bullet is None:
+            merged.append(det_row)
+            continue
+        candidate = _WS_RE.sub(" ", _CONTROL_CHARS_RE.sub(" ", llm_bullet)).strip().lstrip("-•* ")
+        ok, reason = verify_xyz_rewrite(raw["source_bullet"], raw["x"], raw["y"], raw["z"], candidate)
+        if not ok:
+            merged.append({**det_row, "reason": f"fallback:{reason}"})
+            continue
+        merged.append({"id": eid, "bullet": candidate, "verified": True, "source": "freeai", "reason": "ok"})
+        freeai_count += 1
+
+    if freeai_count == 0:
+        top_source = "deterministic"
+    elif freeai_count == len(merged):
+        top_source = "freeai"
+    else:
+        top_source = "mixed"
+    return {"items": merged, "source": top_source}
