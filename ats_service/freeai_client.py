@@ -270,7 +270,7 @@ async def _call_freeai_json(
         body = {
             "model": cfg["model"],
             "temperature": 0.0,
-            "max_tokens": max_tokens,
+            "max_tokens": max(2048, int(max_tokens)),
             "stream": True,
             "response_format": {"type": "json_object"},
             "messages": [
