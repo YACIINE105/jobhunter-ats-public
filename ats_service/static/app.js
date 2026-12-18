@@ -237,21 +237,46 @@ function createCvInputController({
   };
 }
 
-function initTabs(resultsRoot, onTabSwitch) {
-  const tabs = [
-    document.getElementById("tab-full"),
-    document.getElementById("tab-jd"),
-    document.getElementById("tab-cv"),
-  ].filter(Boolean);
+function focusResultHeading(container) {
+  if (!container) return;
+  const heading = container.querySelector(".ats-card-title, h1, h2, h3");
+  if (!heading) return;
+  if (!heading.hasAttribute("tabindex")) {
+    heading.setAttribute("tabindex", "-1");
+  }
+  heading.focus({ preventScroll: true });
+}
 
-  const panels = {
-    "tab-full": document.getElementById("panel-full"),
-    "tab-jd": document.getElementById("panel-jd"),
-    "tab-cv": document.getElementById("panel-cv"),
-  };
+function getModeLabel(mode) {
+  if (mode === "jd") return "JD Analyzer";
+  if (mode === "cv") return "CV Self-Check";
+  return "Full ATS Check";
+}
 
-  function activateTab(targetTab, focusTab = false) {
-    if (typeof onTabSwitch === "function") onTabSwitch();
+function formatDiscardMessage(state, reason) {
+  const parts = [];
+  if (state.dirtyDraft) parts.push("unsaved draft edits");
+  if (state.appliedCount > 0) {
+    parts.push(`${state.appliedCount} applied ${state.appliedCount === 1 ? "change" : "changes"}`);
+  }
+  const detail = parts.join(" and ") || "current edits";
+  if (reason === "switch") {
+    return `Switching modes will discard ${detail}. Continue?`;
+  }
+  if (reason === "clear") {
+    return `Clearing results will discard ${detail}. Continue?`;
+  }
+  if (reason === "replace-changed") {
+    return `Your edits changed while the new check was running. Replacing results will discard ${detail}. Continue?`;
+  }
+  return `Running a new check will discard ${detail}. Continue?`;
+}
+
+function initTabs(tabs, panels, initiallySelected, onTabSwitch) {
+  let currentTab = initiallySelected || tabs[0] || null;
+
+  function applyTabUi(targetTab, focusTab = false) {
+    currentTab = targetTab;
     for (const tab of tabs) {
       const isSelected = tab === targetTab;
       tab.setAttribute("aria-selected", String(isSelected));
@@ -259,11 +284,16 @@ function initTabs(resultsRoot, onTabSwitch) {
       const panel = panels[tab.id];
       if (panel) panel.hidden = !isSelected;
     }
-    if (resultsRoot) {
-      while (resultsRoot.firstChild) resultsRoot.removeChild(resultsRoot.firstChild);
-      resultsRoot.hidden = true;
-    }
     if (focusTab && targetTab) targetTab.focus();
+  }
+
+  function activateTab(targetTab, focusTab = false) {
+    if (!targetTab || targetTab === currentTab) return;
+    if (typeof onTabSwitch === "function") {
+      const allowed = onTabSwitch(targetTab, currentTab);
+      if (allowed === false) return;
+    }
+    applyTabUi(targetTab, focusTab);
   }
 
   tabs.forEach((tab, idx) => {
@@ -281,15 +311,158 @@ function initTabs(resultsRoot, onTabSwitch) {
     });
   });
 
-  const initiallySelected = tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs[0];
-  if (initiallySelected) activateTab(initiallySelected, false);
+  if (currentTab) applyTabUi(currentTab, false);
+
+  return {
+    getActiveTab: () => currentTab,
+    getActiveMode: () => (currentTab && currentTab.dataset ? currentTab.dataset.mode : "full"),
+  };
 }
 
 function initApp() {
   const resultsRoot = document.getElementById("results-root");
+  const statusLive = document.getElementById("ats-status-live");
+  const workbenchInputs = document.getElementById("ats-workbench-inputs");
+  const summaryBar = document.getElementById("ats-input-summary-bar");
+  const summaryMode = document.getElementById("ats-summary-mode");
+  const summarySource = document.getElementById("ats-summary-source");
+  const summaryTarget = document.getElementById("ats-summary-target");
+  const changeInputBtn = document.getElementById("ats-change-input-btn");
+
+  const tabs = [
+    document.getElementById("tab-full"),
+    document.getElementById("tab-jd"),
+    document.getElementById("tab-cv"),
+  ].filter(Boolean);
+
+  const panels = {
+    "tab-full": document.getElementById("panel-full"),
+    "tab-jd": document.getElementById("panel-jd"),
+    "tab-cv": document.getElementById("panel-cv"),
+  };
+
   let activeController = null;
+  let latestRequestToken = 0;
+  let currentCheckData = null;
+  let hasMountedResult = false;
+  let resultsMutationSeq = 0;
+  let announceTimer = null;
+
+  function announceStatus(message) {
+    if (!statusLive) return;
+    const text = String(message || "").trim();
+    if (!text) return;
+    if (announceTimer) {
+      clearTimeout(announceTimer);
+      announceTimer = null;
+    }
+    if (statusLive.textContent === text) {
+      statusLive.textContent = "";
+      announceTimer = setTimeout(() => {
+        statusLive.textContent = text;
+        announceTimer = null;
+      }, 20);
+    } else {
+      statusLive.textContent = text;
+    }
+  }
+
+  function getStudioVersion(checkData) {
+    const studio = window.AtsFixStudio;
+    if (!studio || !checkData || typeof studio.getBuildState !== "function") return null;
+    try {
+      const bs = studio.getBuildState(checkData);
+      if (!bs || bs.version === undefined || bs.version === null) return null;
+      const num = Number(bs.version);
+      return Number.isFinite(num) ? num : String(bs.version);
+    } catch {
+      return null;
+    }
+  }
+
+  function getSessionGuardState() {
+    let dirtyDraft = false;
+    try {
+      if (window.AtsRender && typeof window.AtsRender.hasDirtyDraft === "function") {
+        dirtyDraft = Boolean(window.AtsRender.hasDirtyDraft());
+      }
+    } catch {
+      dirtyDraft = false;
+    }
+
+    let appliedCount = 0;
+    const studio = window.AtsFixStudio;
+    if (studio && currentCheckData) {
+      try {
+        if (typeof studio.getAppliedSummaryCounts === "function") {
+          const counts = studio.getAppliedSummaryCounts(currentCheckData);
+          if (counts && typeof counts.total === "number" && Number.isFinite(counts.total)) {
+            appliedCount = Math.max(appliedCount, counts.total);
+          }
+        }
+      } catch {
+        // ignore studio read errors
+      }
+      try {
+        if (typeof studio.getBuildState === "function") {
+          const bs = studio.getBuildState(currentCheckData);
+          if (bs) {
+            const bsPending = Number(bs.pendingCount ?? bs.pending_count ?? 0);
+            const bsApplied = Number(bs.appliedCount ?? bs.applied_count ?? 0);
+            if (Number.isFinite(bsPending) && bsPending > 0) {
+              appliedCount = Math.max(appliedCount, bsPending);
+            }
+            if (Number.isFinite(bsApplied) && bsApplied > 0) {
+              appliedCount = Math.max(appliedCount, bsApplied);
+            }
+          }
+        }
+      } catch {
+        // ignore studio read errors
+      }
+    }
+
+    return {
+      dirtyDraft,
+      appliedCount,
+      hasWork: dirtyDraft || appliedCount > 0,
+    };
+  }
+
+  function confirmDiscard(reason) {
+    const state = getSessionGuardState();
+    if (!state.hasWork) return true;
+    return window.confirm(formatDiscardMessage(state, reason));
+  }
+
+  function captureSessionSnapshot() {
+    const state = getSessionGuardState();
+    return {
+      hadMountedResult: hasMountedResult,
+      sessionRef: currentCheckData,
+      dirtyDraft: state.dirtyDraft,
+      appliedCount: state.appliedCount,
+      version: getStudioVersion(currentCheckData),
+      mutationSeq: resultsMutationSeq,
+    };
+  }
+
+  function didEditsChangeSince(snapshot) {
+    if (!snapshot || !snapshot.hadMountedResult || !hasMountedResult) return false;
+    const now = getSessionGuardState();
+    if (!now.hasWork) return false;
+    const nowVersion = getStudioVersion(currentCheckData);
+    if (now.dirtyDraft && !snapshot.dirtyDraft) return true;
+    if (now.appliedCount !== snapshot.appliedCount) return true;
+    if (nowVersion !== null && snapshot.version !== null && nowVersion !== snapshot.version) {
+      return true;
+    }
+    if (resultsMutationSeq !== snapshot.mutationSeq) return true;
+    return false;
+  }
 
   function abortActiveCheck() {
+    latestRequestToken += 1;
     if (activeController) {
       activeController.abort();
       activeController = null;
@@ -298,11 +471,134 @@ function initApp() {
 
   function startCheckRequest() {
     abortActiveCheck();
-    activeController = new AbortController();
-    return activeController;
+    const token = latestRequestToken;
+    const controller = new AbortController();
+    activeController = controller;
+    return { controller, token };
   }
 
-  initTabs(resultsRoot, abortActiveCheck);
+  function disposeActiveResults() {
+    try {
+      if (window.AtsRender && typeof window.AtsRender.disposePreview === "function") {
+        window.AtsRender.disposePreview();
+      }
+    } catch {
+      // ignore preview disposal errors during transition
+    }
+    currentCheckData = null;
+    hasMountedResult = false;
+    if (resultsRoot) {
+      while (resultsRoot.firstChild) resultsRoot.removeChild(resultsRoot.firstChild);
+      resultsRoot.hidden = true;
+    }
+  }
+
+  function setInputsExpanded(expanded) {
+    if (workbenchInputs) workbenchInputs.hidden = !expanded;
+    if (changeInputBtn) {
+      changeInputBtn.setAttribute("aria-expanded", String(Boolean(expanded)));
+      changeInputBtn.textContent = expanded ? "Hide inputs" : "Change CV / JD";
+    }
+  }
+
+  function collapseInputsWithSummary(mode, sourceLabel, targetLabel) {
+    if (summaryMode) summaryMode.textContent = getModeLabel(mode);
+    if (summarySource) summarySource.textContent = sourceLabel || "Submitted input";
+    if (summaryTarget) {
+      const cleanTarget = String(targetLabel || "").trim();
+      summaryTarget.textContent = cleanTarget;
+      summaryTarget.hidden = !cleanTarget;
+    }
+    if (summaryBar) summaryBar.hidden = false;
+    setInputsExpanded(false);
+  }
+
+  function resetSummaryBar() {
+    if (summaryBar) summaryBar.hidden = true;
+    if (summarySource) summarySource.textContent = "";
+    if (summaryTarget) {
+      summaryTarget.textContent = "";
+      summaryTarget.hidden = true;
+    }
+    setInputsExpanded(true);
+  }
+
+  function focusActiveForm(mode) {
+    if (mode === "jd") {
+      const el = document.getElementById("jd-only-text") || document.getElementById("jd-form");
+      if (el) {
+        if (!el.matches("input, textarea, select, button") && !el.hasAttribute("tabindex")) {
+          el.setAttribute("tabindex", "-1");
+        }
+        el.focus();
+      }
+      return;
+    }
+    if (mode === "cv") {
+      const el =
+        (cvOnlyCtrl && cvOnlyCtrl.isPasteMode()
+          ? document.getElementById("cv-only-text")
+          : document.getElementById("cv-file")) || document.getElementById("cv-form");
+      if (el) el.focus();
+      return;
+    }
+    const el =
+      (fullCvCtrl && fullCvCtrl.isPasteMode()
+        ? document.getElementById("full-cv-text")
+        : document.getElementById("full-file")) ||
+      document.getElementById("full-jd-text") ||
+      document.getElementById("full-form");
+    if (el) el.focus();
+  }
+
+  function handleClearResults() {
+    if (!confirmDiscard("clear")) {
+      announceStatus("Clear cancelled. Current edits kept.");
+      return;
+    }
+    abortActiveCheck();
+    disposeActiveResults();
+    resetSummaryBar();
+    announceStatus("Results cleared.");
+    focusActiveForm(tabCtrl.getActiveMode());
+  }
+
+  if (resultsRoot) {
+    resultsRoot.addEventListener("input", () => {
+      resultsMutationSeq += 1;
+    });
+    resultsRoot.addEventListener(
+      "click",
+      (e) => {
+        const clearBtn = e.target && e.target.closest ? e.target.closest(".ats-clear-btn") : null;
+        if (!clearBtn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        handleClearResults();
+      },
+      true
+    );
+  }
+
+  document.addEventListener("ats-studio-state-change", () => {
+    resultsMutationSeq += 1;
+  });
+
+  const initiallySelected = tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs[0];
+  const tabCtrl = initTabs(tabs, panels, initiallySelected, (nextTab) => {
+    if (!confirmDiscard("switch")) {
+      announceStatus("Mode switch cancelled. Current edits kept.");
+      return false;
+    }
+    abortActiveCheck();
+    disposeActiveResults();
+    resetSummaryBar();
+    const nextMode = nextTab && nextTab.dataset ? nextTab.dataset.mode : "full";
+    announceStatus(`Switched to ${getModeLabel(nextMode)}.`);
+    return true;
+  });
+
   if (!resultsRoot) return;
 
   // Tab 1: Full ATS Check
@@ -322,73 +618,6 @@ function initApp() {
     errorEl: fullError,
   });
 
-  if (fullForm) {
-    fullForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      clearInlineError(fullError);
-
-      const jd = fullJdText ? fullJdText.value.trim() : "";
-      if (!jd) {
-        showInlineError(fullError, "Please paste the job description before running the check.");
-        if (fullJdText) fullJdText.focus();
-        return;
-      }
-
-      const fd = new FormData();
-      fd.append("jd_text", jd);
-      fd.append("ats_profile", fullProfile ? fullProfile.value : "generic");
-
-      if (fullCvCtrl.isPasteMode()) {
-        const cvText = fullCvCtrl.getText();
-        if (!cvText) {
-          showInlineError(fullError, "Please paste your CV text or switch to file upload.");
-          return;
-        }
-        fd.append("cv_text", cvText);
-      } else {
-        const file = fullCvCtrl.getFile();
-        if (!file) {
-          showInlineError(fullError, "Please upload a CV (.pdf, .docx, .txt) or paste CV text.");
-          return;
-        }
-        fd.append("cv_file", file);
-      }
-
-      const controller = startCheckRequest();
-      setButtonLoading(fullSubmit, true, "Scoring 5 Lenses...");
-      showLoadingCard(resultsRoot, "Scoring your CV across 5 ATS lenses...");
-      try {
-        const res = await fetch("/api/v1/check/full", {
-          method: "POST",
-          body: fd,
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        if (!res.ok) {
-          const errObj = await parseErrorResponse(res);
-          if (controller.signal.aborted) return;
-          renderError(resultsRoot, errObj, () => fullCvCtrl.switchToPaste());
-        } else {
-          const data = await res.json();
-          if (controller.signal.aborted) return;
-          renderFullResult(resultsRoot, data);
-        }
-        revealResults(resultsRoot);
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        renderError(
-          resultsRoot,
-          { code: "ERR_NETWORK", message: "Could not reach the ATS service. Please try again." },
-          () => fullCvCtrl.switchToPaste()
-        );
-        revealResults(resultsRoot);
-      } finally {
-        if (activeController === controller) activeController = null;
-        setButtonLoading(fullSubmit, false);
-      }
-    });
-  }
-
   // Tab 2: JD Analyzer
   const jdForm = document.getElementById("jd-form");
   const jdTitle = document.getElementById("jd-title");
@@ -396,57 +625,6 @@ function initApp() {
   const jdOnlyText = document.getElementById("jd-only-text");
   const jdError = document.getElementById("jd-error");
   const jdSubmit = document.getElementById("jd-submit");
-
-  if (jdForm) {
-    jdForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      clearInlineError(jdError);
-
-      const jd = jdOnlyText ? jdOnlyText.value.trim() : "";
-      if (!jd) {
-        showInlineError(jdError, "Please paste a job description to analyze.");
-        if (jdOnlyText) jdOnlyText.focus();
-        return;
-      }
-
-      const controller = startCheckRequest();
-      setButtonLoading(jdSubmit, true, "Analyzing JD...");
-      showLoadingCard(resultsRoot, "Analyzing job description requirements...");
-      try {
-        const res = await fetch("/api/v1/check/jd", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jd_text: jd,
-            title: jdTitle ? jdTitle.value.trim() : "",
-            company: jdCompany ? jdCompany.value.trim() : "",
-          }),
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        if (!res.ok) {
-          const errObj = await parseErrorResponse(res);
-          if (controller.signal.aborted) return;
-          renderError(resultsRoot, errObj);
-        } else {
-          const data = await res.json();
-          if (controller.signal.aborted) return;
-          renderJdResult(resultsRoot, data);
-        }
-        revealResults(resultsRoot);
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        renderError(resultsRoot, {
-          code: "ERR_NETWORK",
-          message: "Could not reach the ATS service. Please try again.",
-        });
-        revealResults(resultsRoot);
-      } finally {
-        if (activeController === controller) activeController = null;
-        setButtonLoading(jdSubmit, false);
-      }
-    });
-  }
 
   // Tab 3: CV Self-Check
   const cvForm = document.getElementById("cv-form");
@@ -463,12 +641,241 @@ function initApp() {
     errorEl: cvError,
   });
 
+  if (changeInputBtn) {
+    changeInputBtn.addEventListener("click", () => {
+      const willExpand = Boolean(workbenchInputs && workbenchInputs.hidden);
+      setInputsExpanded(willExpand);
+      if (willExpand) {
+        focusActiveForm(tabCtrl.getActiveMode());
+      } else {
+        changeInputBtn.focus();
+      }
+    });
+  }
+
+  async function runCheck({
+    mode,
+    url,
+    fetchOptions,
+    submittedJd,
+    submitBtn,
+    errorEl,
+    loadingLabel,
+    loadingStatus,
+    renderSuccess,
+    buildSummary,
+    buildAnnouncement,
+    onSwitchToPaste,
+  }) {
+    if (!confirmDiscard("replace")) {
+      announceStatus("New check cancelled. Current edits kept.");
+      return;
+    }
+
+    const snapshot = captureSessionSnapshot();
+    const { controller, token } = startCheckRequest();
+    const keepExistingMounted = hasMountedResult;
+
+    setButtonLoading(submitBtn, true, loadingLabel);
+    announceStatus(loadingStatus);
+    if (!keepExistingMounted) {
+      showLoadingCard(resultsRoot, loadingStatus);
+    }
+
+    try {
+      const res = await fetch(url, {
+        ...fetchOptions,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || token !== latestRequestToken) return;
+
+      if (!res.ok) {
+        const errObj = await parseErrorResponse(res);
+        if (controller.signal.aborted || token !== latestRequestToken) return;
+        if (keepExistingMounted && hasMountedResult) {
+          showInlineError(errorEl, errObj.message);
+          announceStatus(`Check failed. Current results kept. ${errObj.message}`);
+        } else {
+          renderError(resultsRoot, errObj, onSwitchToPaste);
+          revealResults(resultsRoot);
+          focusResultHeading(resultsRoot);
+          announceStatus(errObj.message);
+        }
+        return;
+      }
+
+      const data = await res.json();
+      if (controller.signal.aborted || token !== latestRequestToken) return;
+
+      if (didEditsChangeSince(snapshot)) {
+        const confirmed = window.confirm(
+          formatDiscardMessage(getSessionGuardState(), "replace-changed")
+        );
+        if (!confirmed || controller.signal.aborted || token !== latestRequestToken) {
+          announceStatus("Replacement cancelled. Current edits kept.");
+          return;
+        }
+      }
+
+      disposeActiveResults();
+      if (data && typeof data === "object") {
+        if (typeof submittedJd === "string") {
+          data.jd_text = submittedJd;
+        } else if (mode === "cv") {
+          data.jd_text = "";
+        }
+        data._check_mode = mode;
+      }
+      renderSuccess(resultsRoot, data);
+      currentCheckData = data;
+      hasMountedResult = true;
+
+      const summary = buildSummary(data);
+      collapseInputsWithSummary(mode, summary.source, summary.target);
+      revealResults(resultsRoot);
+      focusResultHeading(resultsRoot);
+      announceStatus(buildAnnouncement(data));
+    } catch (err) {
+      if ((err && err.name === "AbortError") || token !== latestRequestToken) return;
+      const errObj = {
+        code: "ERR_NETWORK",
+        message: "Could not reach the ATS service. Please try again.",
+      };
+      if (keepExistingMounted && hasMountedResult) {
+        showInlineError(errorEl, errObj.message);
+        announceStatus(`Check failed. Current results kept. ${errObj.message}`);
+      } else {
+        renderError(resultsRoot, errObj, onSwitchToPaste);
+        revealResults(resultsRoot);
+        focusResultHeading(resultsRoot);
+        announceStatus(errObj.message);
+      }
+    } finally {
+      if (activeController === controller) activeController = null;
+      setButtonLoading(submitBtn, false);
+    }
+  }
+
+  if (fullForm) {
+    fullForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearInlineError(fullError);
+
+      const jd = fullJdText ? fullJdText.value.trim() : "";
+      if (!jd) {
+        showInlineError(fullError, "Please paste the job description before running the check.");
+        if (fullJdText) fullJdText.focus();
+        return;
+      }
+
+      const fd = new FormData();
+      fd.append("jd_text", jd);
+      fd.append("ats_profile", fullProfile ? fullProfile.value : "generic");
+
+      let sourceLabel = "Pasted CV";
+      if (fullCvCtrl.isPasteMode()) {
+        const cvText = fullCvCtrl.getText();
+        if (!cvText) {
+          showInlineError(fullError, "Please paste your CV text or switch to file upload.");
+          return;
+        }
+        fd.append("cv_text", cvText);
+      } else {
+        const file = fullCvCtrl.getFile();
+        if (!file) {
+          showInlineError(fullError, "Please upload a CV (.pdf, .docx, .txt) or paste CV text.");
+          return;
+        }
+        fd.append("cv_file", file);
+        sourceLabel = file.name || "Uploaded CV";
+      }
+
+      const profileLabel =
+        fullProfile && fullProfile.selectedOptions && fullProfile.selectedOptions[0]
+          ? fullProfile.selectedOptions[0].textContent.trim()
+          : "";
+
+      await runCheck({
+        mode: "full",
+        url: "/api/v1/check/full",
+        fetchOptions: { method: "POST", body: fd },
+        submittedJd: jd,
+        submitBtn: fullSubmit,
+        errorEl: fullError,
+        loadingLabel: "Scoring 5 Lenses...",
+        loadingStatus: "Scoring your CV across 5 ATS lenses...",
+        renderSuccess: renderFullResult,
+        buildSummary: (data) => {
+          const role = String(
+            (data && (data.target_title || data.title || (data.jd && data.jd.title))) || ""
+          ).trim();
+          const target = [role, profileLabel].filter(Boolean).join(" · ");
+          return { source: sourceLabel, target };
+        },
+        buildAnnouncement: (data) => {
+          const rawScore = data && (data.score ?? data.overall_score);
+          if (typeof rawScore === "number" && Number.isFinite(rawScore)) {
+            return `Full ATS check complete. Score ${Math.round(rawScore)} out of 100.`;
+          }
+          return "Full ATS check complete.";
+        },
+        onSwitchToPaste: () => fullCvCtrl.switchToPaste(),
+      });
+    });
+  }
+
+  if (jdForm) {
+    jdForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearInlineError(jdError);
+
+      const jd = jdOnlyText ? jdOnlyText.value.trim() : "";
+      if (!jd) {
+        showInlineError(jdError, "Please paste a job description to analyze.");
+        if (jdOnlyText) jdOnlyText.focus();
+        return;
+      }
+
+      const titleVal = jdTitle ? jdTitle.value.trim() : "";
+      const companyVal = jdCompany ? jdCompany.value.trim() : "";
+
+      await runCheck({
+        mode: "jd",
+        url: "/api/v1/check/jd",
+        fetchOptions: {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jd_text: jd,
+            title: titleVal,
+            company: companyVal,
+          }),
+        },
+        submitBtn: jdSubmit,
+        errorEl: jdError,
+        loadingLabel: "Analyzing JD...",
+        loadingStatus: "Analyzing job description requirements...",
+        renderSuccess: renderJdResult,
+        buildSummary: (data) => {
+          const role = String((data && data.title) || titleVal || "").trim();
+          const company = String((data && data.company) || companyVal || "").trim();
+          return {
+            source: role || "Pasted job description",
+            target: company,
+          };
+        },
+        buildAnnouncement: () => "Job description analysis complete.",
+      });
+    });
+  }
+
   if (cvForm) {
     cvForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       clearInlineError(cvError);
 
       const fd = new FormData();
+      let sourceLabel = "Pasted CV";
       if (cvOnlyCtrl.isPasteMode()) {
         const cvText = cvOnlyCtrl.getText();
         if (!cvText) {
@@ -483,40 +890,23 @@ function initApp() {
           return;
         }
         fd.append("cv_file", file);
+        sourceLabel = file.name || "Uploaded CV";
       }
 
-      const controller = startCheckRequest();
-      setButtonLoading(cvSubmit, true, "Auditing CV...");
-      showLoadingCard(resultsRoot, "Auditing CV parsability and readiness...");
-      try {
-        const res = await fetch("/api/v1/check/cv", {
-          method: "POST",
-          body: fd,
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        if (!res.ok) {
-          const errObj = await parseErrorResponse(res);
-          if (controller.signal.aborted) return;
-          renderError(resultsRoot, errObj, () => cvOnlyCtrl.switchToPaste());
-        } else {
-          const data = await res.json();
-          if (controller.signal.aborted) return;
-          renderCvResult(resultsRoot, data);
-        }
-        revealResults(resultsRoot);
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        renderError(
-          resultsRoot,
-          { code: "ERR_NETWORK", message: "Could not reach the ATS service. Please try again." },
-          () => cvOnlyCtrl.switchToPaste()
-        );
-        revealResults(resultsRoot);
-      } finally {
-        if (activeController === controller) activeController = null;
-        setButtonLoading(cvSubmit, false);
-      }
+      await runCheck({
+        mode: "cv",
+        url: "/api/v1/check/cv",
+        fetchOptions: { method: "POST", body: fd },
+        submittedJd: "",
+        submitBtn: cvSubmit,
+        errorEl: cvError,
+        loadingLabel: "Auditing CV...",
+        loadingStatus: "Auditing CV parseability and readiness...",
+        renderSuccess: renderCvResult,
+        buildSummary: () => ({ source: sourceLabel, target: "Parseability audit" }),
+        buildAnnouncement: () => "CV self-check complete.",
+        onSwitchToPaste: () => cvOnlyCtrl.switchToPaste(),
+      });
     });
   }
 

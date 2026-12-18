@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Job Hunter — Public 5-Lens ATS Checker</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 32'%3E%3Cpolygon points='6,0 18,0 12,32 0,32' fill='%23111110'/%3E%3Cpolygon points='24,14 36,14 30,32 18,32' fill='%23D9FF00'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="/ats-static/favicon.svg" />
   <script src="/static/js/theme-init.js"></script>
   <link rel="stylesheet" href="/static/css/tokens.css" />
   <link rel="stylesheet" href="/static/css/base.css" />
@@ -33,67 +33,18 @@
   </header>
 
   <main>
-    <!-- Hero + Editorial 5-Lens Preview -->
+    <!-- Compact Header -->
     <section class="ats-hero">
       <div class="container ats-hero-grid">
         <div class="ats-hero-copy">
-          <div class="hero-meta-strip ats-eyebrow-strip">
-            <span class="hero-meta-tag">5-Lens ATS Scoring</span>
-            <span class="hero-meta-tag">5 ATS Profiles</span>
-            <span class="hero-meta-tag">Deterministic · $0 LLM</span>
-          </div>
-          <h1 class="ats-hero-headline">See How Real ATS Parsers Score Your CV.</h1>
+          <h1 class="ats-hero-headline">Check your CV</h1>
           <p class="ats-hero-subcopy">
-            Run a full 5-lens CV-to-JD match, inspect a job description for required vs. preferred signals, or audit your CV's parseability before you apply.
+            Score a CV against a job description, inspect a JD, or audit CV parseability before you apply.
           </p>
           <p class="ats-privacy-line" role="note" aria-label="Privacy notice">
             <span class="ats-privacy-dot" aria-hidden="true"></span>
             <span>Processed strictly in memory — deleted immediately after scoring, never stored or trained on.</span>
           </p>
-        </div>
-
-        <div class="ats-hero-preview-wrap" aria-hidden="true">
-          <div class="ats-hero-volt-frame"></div>
-          <div class="ats-hero-preview-card">
-            <div class="ats-preview-head">
-              <span class="ats-preview-kicker">Live 5-Lens Preview</span>
-              <span class="ats-preview-profile">GREENHOUSE</span>
-            </div>
-            <div class="ats-preview-score-row">
-              <span class="ats-preview-badge">84</span>
-              <div class="ats-preview-score-meta">
-                <strong class="ats-preview-verdict">Strong ATS match</strong>
-                <span class="ats-preview-sub">Deterministic 5-lens breakdown</span>
-              </div>
-            </div>
-            <div class="ats-preview-bars">
-              <div class="ats-preview-row">
-                <span class="ats-preview-label">Parseability &amp; Format</span>
-                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--92"></span></span>
-                <span class="ats-preview-num">92%</span>
-              </div>
-              <div class="ats-preview-row">
-                <span class="ats-preview-label">Keyword Coverage</span>
-                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--84"></span></span>
-                <span class="ats-preview-num">84%</span>
-              </div>
-              <div class="ats-preview-row">
-                <span class="ats-preview-label">Impact &amp; Evidence</span>
-                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--78"></span></span>
-                <span class="ats-preview-num">78%</span>
-              </div>
-              <div class="ats-preview-row">
-                <span class="ats-preview-label">Role &amp; Title Alignment</span>
-                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--86"></span></span>
-                <span class="ats-preview-num">86%</span>
-              </div>
-              <div class="ats-preview-row">
-                <span class="ats-preview-label">Qualifications</span>
-                <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--80"></span></span>
-                <span class="ats-preview-num">80%</span>
-              </div>
-            </div>
-          </div>
         </div>
       </div>
     </section>
@@ -102,46 +53,61 @@
     <section id="checker" class="ats-workbench-section">
       <div class="container">
         <div class="ats-workbench-card">
-          <div class="ats-tablist-wrap">
-            <div class="ats-tablist" role="tablist" aria-label="ATS check mode">
-              <button
-                type="button"
-                role="tab"
-                id="tab-full"
-                class="ats-tab"
-                data-mode="full"
-                aria-selected="true"
-                aria-controls="panel-full"
-              >
-                <span class="ats-tab-step">01</span>
-                <span>Full ATS Check</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id="tab-jd"
-                class="ats-tab"
-                data-mode="jd"
-                aria-selected="false"
-                aria-controls="panel-jd"
-              >
-                <span class="ats-tab-step">02</span>
-                <span>JD Analyzer</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                id="tab-cv"
-                class="ats-tab"
-                data-mode="cv"
-                aria-selected="false"
-                aria-controls="panel-cv"
-              >
-                <span class="ats-tab-step">03</span>
-                <span>CV Self-Check</span>
-              </button>
+          <div id="ats-input-summary-bar" class="ats-input-summary-bar" hidden>
+            <div class="ats-summary-meta">
+              <span id="ats-summary-mode" class="ats-summary-mode">Full ATS Check</span>
+              <strong id="ats-summary-source" class="ats-summary-source"></strong>
+              <span id="ats-summary-target" class="ats-summary-target" hidden></span>
             </div>
+            <button
+              type="button"
+              id="ats-change-input-btn"
+              class="ats-summary-toggle"
+              aria-expanded="false"
+              aria-controls="ats-workbench-inputs"
+            >
+              Change CV / JD
+            </button>
           </div>
+
+          <div id="ats-workbench-inputs" class="ats-workbench-inputs">
+            <div class="ats-tablist-wrap">
+              <div class="ats-tablist" role="tablist" aria-label="ATS check mode">
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-full"
+                  class="ats-tab"
+                  data-mode="full"
+                  aria-selected="true"
+                  aria-controls="panel-full"
+                >
+                  <span>Full ATS Check</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-jd"
+                  class="ats-tab"
+                  data-mode="jd"
+                  aria-selected="false"
+                  aria-controls="panel-jd"
+                >
+                  <span>JD Analyzer</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  id="tab-cv"
+                  class="ats-tab"
+                  data-mode="cv"
+                  aria-selected="false"
+                  aria-controls="panel-cv"
+                >
+                  <span>CV Self-Check</span>
+                </button>
+              </div>
+            </div>
 
           <!-- Panel 1: Full ATS Check (CV + JD) -->
           <div id="panel-full" class="ats-panel" role="tabpanel" aria-labelledby="tab-full">
@@ -363,60 +329,112 @@
               </div>
             </form>
           </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Results Mount -->
-    <section id="results-root" class="ats-results-section" aria-live="polite" hidden></section>
+    <!-- External Polite Status Region -->
+    <div id="ats-status-live" class="ats-sr-only sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- How It Works: 5-Lens Reference Band -->
+    <!-- Results Mount -->
+    <section id="results-root" class="ats-results-section" hidden></section>
+
+    <!-- How It Works: Collapsed 5-Lens Reference -->
     <section id="how-it-works" class="ats-lenses-band">
       <div class="container">
-        <div class="ats-band-head">
-          <h2 class="ats-band-title">How the 5-Lens ATS Score Works</h2>
-          <p class="ats-band-sub">
-            Deterministic, transparent scoring modeled on modern applicant tracking pipelines.
-          </p>
-        </div>
+        <details class="ats-how-details">
+          <summary class="ats-how-summary">How 5-lens scoring works</summary>
+          <div class="ats-how-content">
+            <div class="ats-band-head">
+              <p class="ats-band-sub">
+                Deterministic, transparent scoring modeled on modern applicant tracking pipelines.
+              </p>
+            </div>
 
-        <div class="ats-lens-explainer-grid">
-          <article class="ats-explainer-card">
-            <span class="ats-explainer-weight">01 · 20%</span>
-            <h3 class="ats-explainer-title">Parseability &amp; Format</h3>
-            <p class="ats-explainer-desc">
-              Verifies clean text extraction, standard section headers, single-column order, and font glyph hygiene.
-            </p>
-          </article>
-          <article class="ats-explainer-card">
-            <span class="ats-explainer-weight">02 · 30%</span>
-            <h3 class="ats-explainer-title">Keyword Coverage</h3>
-            <p class="ats-explainer-desc">
-              Scores must-have, important, and nice-to-have skills extracted directly from the job description.
-            </p>
-          </article>
-          <article class="ats-explainer-card">
-            <span class="ats-explainer-weight">03 · 20%</span>
-            <h3 class="ats-explainer-title">Impact &amp; Evidence</h3>
-            <p class="ats-explainer-desc">
-              Measures quantified outcomes, action verbs, and measurable proof across experience bullets.
-            </p>
-          </article>
-          <article class="ats-explainer-card">
-            <span class="ats-explainer-weight">04 · 15%</span>
-            <h3 class="ats-explainer-title">Role &amp; Title Alignment</h3>
-            <p class="ats-explainer-desc">
-              Compares your career trajectory, target job titles, and seniority cues against the role scope.
-            </p>
-          </article>
-          <article class="ats-explainer-card">
-            <span class="ats-explainer-weight">05 · 15%</span>
-            <h3 class="ats-explainer-title">Qualifications</h3>
-            <p class="ats-explainer-desc">
-              Checks years of experience, degrees, certifications, and hard eligibility filters.
-            </p>
-          </article>
-        </div>
+            <figure class="ats-static-preview" aria-label="Static example of a 5-lens ATS score breakdown">
+              <figcaption class="ats-preview-example-note">Static example</figcaption>
+              <div class="ats-hero-preview-card">
+                <div class="ats-preview-head">
+                  <span class="ats-preview-kicker">5-Lens Preview — Static example</span>
+                  <span class="ats-preview-profile">GREENHOUSE</span>
+                </div>
+                <div class="ats-preview-score-row">
+                  <span class="ats-preview-badge">84</span>
+                  <div class="ats-preview-score-meta">
+                    <strong class="ats-preview-verdict">Strong ATS match</strong>
+                    <span class="ats-preview-sub">Deterministic 5-lens breakdown</span>
+                  </div>
+                </div>
+                <div class="ats-preview-bars">
+                  <div class="ats-preview-row">
+                    <span class="ats-preview-label">Parseability &amp; Format</span>
+                    <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--92"></span></span>
+                    <span class="ats-preview-num">92%</span>
+                  </div>
+                  <div class="ats-preview-row">
+                    <span class="ats-preview-label">Keyword Coverage</span>
+                    <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--84"></span></span>
+                    <span class="ats-preview-num">84%</span>
+                  </div>
+                  <div class="ats-preview-row">
+                    <span class="ats-preview-label">Impact &amp; Evidence</span>
+                    <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--78"></span></span>
+                    <span class="ats-preview-num">78%</span>
+                  </div>
+                  <div class="ats-preview-row">
+                    <span class="ats-preview-label">Role &amp; Title Alignment</span>
+                    <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--86"></span></span>
+                    <span class="ats-preview-num">86%</span>
+                  </div>
+                  <div class="ats-preview-row">
+                    <span class="ats-preview-label">Qualifications</span>
+                    <span class="ats-preview-track"><span class="ats-preview-fill ats-preview-fill--80"></span></span>
+                    <span class="ats-preview-num">80%</span>
+                  </div>
+                </div>
+              </div>
+            </figure>
+
+            <div class="ats-lens-explainer-grid">
+              <article class="ats-explainer-card">
+                <span class="ats-explainer-weight">20%</span>
+                <h3 class="ats-explainer-title">Parseability &amp; Format</h3>
+                <p class="ats-explainer-desc">
+                  Verifies clean text extraction, standard section headers, single-column order, and font glyph hygiene.
+                </p>
+              </article>
+              <article class="ats-explainer-card">
+                <span class="ats-explainer-weight">30%</span>
+                <h3 class="ats-explainer-title">Keyword Coverage</h3>
+                <p class="ats-explainer-desc">
+                  Scores must-have, important, and nice-to-have skills extracted directly from the job description.
+                </p>
+              </article>
+              <article class="ats-explainer-card">
+                <span class="ats-explainer-weight">20%</span>
+                <h3 class="ats-explainer-title">Impact &amp; Evidence</h3>
+                <p class="ats-explainer-desc">
+                  Measures quantified outcomes, action verbs, and measurable proof across experience bullets.
+                </p>
+              </article>
+              <article class="ats-explainer-card">
+                <span class="ats-explainer-weight">15%</span>
+                <h3 class="ats-explainer-title">Role &amp; Title Alignment</h3>
+                <p class="ats-explainer-desc">
+                  Compares your career trajectory, target job titles, and seniority cues against the role scope.
+                </p>
+              </article>
+              <article class="ats-explainer-card">
+                <span class="ats-explainer-weight">15%</span>
+                <h3 class="ats-explainer-title">Qualifications</h3>
+                <p class="ats-explainer-desc">
+                  Checks years of experience, degrees, certifications, and hard eligibility filters.
+                </p>
+              </article>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 

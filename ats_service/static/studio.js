@@ -55,6 +55,11 @@
   let triggerEl = null;
   let keydownHandler = null;
   let stateChangeHandler = null;
+  let activeCheckData = null;
+  let nextSessionSeq = 0;
+  let drawerInstanceSeq = 0;
+  let activeDrawerInstanceId = 0;
+  let savedInertStates = [];
 
   const sessionStore = new WeakMap();
 
@@ -64,6 +69,24 @@
       new CustomEvent("ats-studio-state-change", {
         bubbles: true,
         detail: Object.assign({ checkData }, detail || {}),
+      })
+    );
+  }
+
+  function invalidateSessionCache(checkData, session, extraDetail) {
+    if (!session || session.disposed) return;
+    session.version += 1;
+    session.builtRevision = null;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    session.editedPagesLayout = null;
+    session.cachedFilename = DOWNLOAD_FILENAME;
+    dispatchStudioStateChange(
+      checkData,
+      Object.assign({}, extraDetail || {}, {
+        type: "cache-invalidated",
+        sessionId: session.sessionId,
+        version: session.version,
       })
     );
   }
@@ -89,7 +112,12 @@
     const rawHeader = baseAst.header && typeof baseAst.header === "object" ? baseAst.header : {};
     const rawProjects = Array.isArray(baseAst.projects) ? baseAst.projects : [];
     const session = {
+      sessionId: "studio-" + (++nextSessionSeq),
+      disposed: false,
       headline: String(rawHeader.headline || ""),
+      headlineFieldRevision: 0,
+      headlineRequestId: 0,
+      headlineAbortController: null,
       links: Array.isArray(rawHeader.links)
         ? rawHeader.links.map(normalizeSafeUrl).filter(Boolean).slice(0, MAX_LINKS)
         : [],
@@ -113,12 +141,17 @@
       density: "standard",
       pageSize: "A4",
       accentHex: ACCENT_PRESETS[0].hex,
+      builtRevision: null,
       cachedBlob: null,
       cachedVerification: null,
       editedPagesLayout: null,
       cachedFilename: DOWNLOAD_FILENAME,
       version: 0,
       building: false,
+      inFlightBuild: null,
+      inFlightBuildSessionId: null,
+      inFlightBuildVersion: null,
+      buildAbortController: null,
     };
 
     for (const fix of safeFixes) {
@@ -169,11 +202,7 @@
     if (!hasValidBulletPath(baseAst, prompt.target_path)) return false;
     const nextText = text === undefined || text === null ? "" : String(text);
     session.metricEdits.set(id, nextText);
-    session.version += 1;
-    session.cachedBlob = null;
-    session.cachedVerification = null;
-    session.editedPagesLayout = null;
-    dispatchStudioStateChange(checkData, { type: "metric-edit", id, text: nextText });
+    invalidateSessionCache(checkData, session, { changeKind: "metric-edit", id, text: nextText });
     return true;
   }
 
@@ -183,11 +212,7 @@
     if (!session.metricPromptsById.has(id)) return "";
     const original = session.metricOriginals.has(id) ? session.metricOriginals.get(id) : "";
     session.metricEdits.set(id, original);
-    session.version += 1;
-    session.cachedBlob = null;
-    session.cachedVerification = null;
-    session.editedPagesLayout = null;
-    dispatchStudioStateChange(checkData, { type: "metric-undo", id, text: original });
+    invalidateSessionCache(checkData, session, { changeKind: "metric-undo", id, text: original });
     return original;
   }
 
@@ -201,11 +226,7 @@
     } else {
       session.skippedPrompts.delete(id);
     }
-    session.version += 1;
-    session.cachedBlob = null;
-    session.cachedVerification = null;
-    session.editedPagesLayout = null;
-    dispatchStudioStateChange(checkData, { type: "metric-skip", id, skipped: flag });
+    invalidateSessionCache(checkData, session, { changeKind: "metric-skip", id, skipped: flag });
     return flag;
   }
 
@@ -234,11 +255,10 @@
       applied.push(entry);
     }
     if (applied.length === 0) return 0;
-    session.version += 1;
-    session.cachedBlob = null;
-    session.cachedVerification = null;
-    session.editedPagesLayout = null;
-    dispatchStudioStateChange(checkData, { type: "skill-placements", placements: applied });
+    invalidateSessionCache(checkData, session, {
+      changeKind: "skill-placements",
+      placements: applied,
+    });
     return applied.length;
   }
 
@@ -414,13 +434,11 @@
       payload.before_scores = beforeScores;
     }
 
-    let jdText = typeof checkData?.jd_text === "string" ? checkData.jd_text.trim() : "";
-    if (!jdText) {
-      const fullJdEl = document.getElementById("full-jd-text");
-      const jdOnlyEl = document.getElementById("jd-only-text");
-      jdText =
-        (fullJdEl && typeof fullJdEl.value === "string" ? fullJdEl.value.trim() : "") ||
-        (jdOnlyEl && typeof jdOnlyEl.value === "string" ? jdOnlyEl.value.trim() : "");
+    let jdText = "";
+    if (checkData?._check_mode === "cv") {
+      jdText = "";
+    } else if (typeof checkData?.jd_text === "string") {
+      jdText = checkData.jd_text.trim();
     }
     if (jdText) {
       payload.jd_text = jdText;
@@ -429,85 +447,220 @@
     return payload;
   }
 
-  async function buildAndRefreshPreview(checkData) {
-    const session = getSession(checkData);
-    if (!session) {
-      throw new Error("No CV data available to build.");
+  function getBuildState(checkData) {
+    const session =
+      checkData && typeof checkData === "object" && sessionStore.has(checkData)
+        ? sessionStore.get(checkData)
+        : null;
+    if (!session || session.disposed) {
+      return {
+        sessionId: session ? session.sessionId : null,
+        version: session ? session.version : 0,
+        builtRevision: null,
+        isCurrent: false,
+        building: false,
+        pendingCount: 0,
+        cachedBlob: null,
+        cachedVerification: null,
+        editedPagesLayout: null,
+        cachedFilename: DOWNLOAD_FILENAME,
+      };
     }
-    if (session.building) {
-      throw new Error("A PDF build is already in progress. Please wait.");
+    const isCurrent = Boolean(
+      session.builtRevision === session.version &&
+        session.cachedBlob &&
+        Array.isArray(session.editedPagesLayout) &&
+        session.editedPagesLayout.length > 0
+    );
+    return {
+      sessionId: session.sessionId,
+      version: session.version,
+      builtRevision: session.builtRevision,
+      isCurrent,
+      building: Boolean(session.building),
+      pendingCount: getAppliedSummaryCounts(checkData).total,
+      cachedBlob: session.cachedBlob,
+      cachedVerification: session.cachedVerification,
+      editedPagesLayout: session.editedPagesLayout,
+      cachedFilename: session.cachedFilename || DOWNLOAD_FILENAME,
+    };
+  }
+
+  function makeObsoleteBuildError() {
+    const err = new Error("Build discarded because CV edits changed. Please rebuild.");
+    err.code = "OBSOLETE_BUILD";
+    return err;
+  }
+
+  function runBuild(checkData) {
+    const session = getSession(checkData);
+    if (!session || session.disposed) {
+      return Promise.reject(new Error("No CV data available to build."));
     }
 
     for (const [id, val] of session.metricEdits.entries()) {
       const edited = String(val || "").trim();
       const orig = String(session.metricOriginals.get(id) || "").trim();
       if (edited && edited !== orig && PLACEHOLDER_RE.test(edited)) {
-        throw new Error(
-          "Replace or remove placeholder tokens like [XX%] or [TBD] before building your PDF."
+        return Promise.reject(
+          new Error(
+            "Replace or remove placeholder tokens like [XX%] or [TBD] before building your PDF."
+          )
         );
       }
     }
 
+    const capturedSessionId = session.sessionId;
     const buildVersion = session.version;
-    session.building = true;
-    try {
-      const payload = assembleBuildPayload(checkData);
-      const res = await fetch(BUILD_ENDPOINT + "?response_format=json", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
 
-      if (!res.ok) {
-        let errPayload = null;
-        try {
-          errPayload = await res.json();
-        } catch (_e) {
-          errPayload = null;
-        }
-        throw new Error(extractErrorMessage(res.status, errPayload));
+    // Coalesce duplicate in-flight builds for the exact same (sessionId, version)
+    if (
+      session.inFlightBuild &&
+      session.inFlightBuildSessionId === capturedSessionId &&
+      session.inFlightBuildVersion === buildVersion
+    ) {
+      return session.inFlightBuild;
+    }
+
+    // Abort any older superseded build request
+    if (session.buildAbortController) {
+      try {
+        session.buildAbortController.abort();
+      } catch (_abortErr) {
+        // ignore abort errors
       }
+      session.buildAbortController = null;
+    }
 
-      const data = await res.json();
-      const blob = decodeBase64ToPdfBlob(data && data.pdf_base64);
-      const verification =
-        data && data.verification && typeof data.verification === "object"
-          ? data.verification
-          : null;
-      const pagesLayout = Array.isArray(data && data.pages_layout) ? data.pages_layout : [];
-      const filename =
-        data && typeof data.filename === "string" && data.filename.trim()
-          ? data.filename.trim()
-          : DOWNLOAD_FILENAME;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    session.buildAbortController = controller;
+    session.building = true;
+    session.inFlightBuildSessionId = capturedSessionId;
+    session.inFlightBuildVersion = buildVersion;
 
-      if (session.version === buildVersion) {
+    const isBuildCurrent = () =>
+      !session.disposed &&
+      sessionStore.get(checkData) === session &&
+      session.sessionId === capturedSessionId &&
+      session.version === buildVersion;
+
+    const buildPromise = (async () => {
+      try {
+        const payload = assembleBuildPayload(checkData);
+        const fetchOptions = {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify(payload),
+        };
+        if (controller) {
+          fetchOptions.signal = controller.signal;
+        }
+        const res = await fetch(BUILD_ENDPOINT + "?response_format=json", fetchOptions);
+
+        if (!isBuildCurrent()) {
+          throw makeObsoleteBuildError();
+        }
+
+        if (!res.ok) {
+          let errPayload = null;
+          try {
+            errPayload = await res.json();
+          } catch (_e) {
+            errPayload = null;
+          }
+          if (!isBuildCurrent()) {
+            throw makeObsoleteBuildError();
+          }
+          throw new Error(extractErrorMessage(res.status, errPayload));
+        }
+
+        const data = await res.json();
+        if (!isBuildCurrent()) {
+          throw makeObsoleteBuildError();
+        }
+
+        const blob = decodeBase64ToPdfBlob(data && data.pdf_base64);
+        const verification =
+          data && data.verification && typeof data.verification === "object"
+            ? data.verification
+            : null;
+        const pagesLayout = Array.isArray(data && data.pages_layout) ? data.pages_layout : [];
+        const filename =
+          data && typeof data.filename === "string" && data.filename.trim()
+            ? data.filename.trim()
+            : DOWNLOAD_FILENAME;
+
+        if (!isBuildCurrent()) {
+          throw makeObsoleteBuildError();
+        }
+
+        session.builtRevision = buildVersion;
         session.cachedBlob = blob;
         session.cachedVerification = verification;
         session.editedPagesLayout = pagesLayout;
         session.cachedFilename = filename;
+
         dispatchStudioStateChange(checkData, {
-          type: "pdf-built",
+          type: "build-complete",
+          sessionId: session.sessionId,
+          version: session.version,
+          builtRevision: session.builtRevision,
           verification,
           pages_layout: pagesLayout,
           filename,
         });
-      }
 
-      return { verification, pages_layout: pagesLayout, blob, filename };
-    } catch (err) {
-      if (err instanceof Error) throw err;
-      throw new Error("Network error while building the PDF. Please check your connection and retry.");
-    } finally {
-      session.building = false;
-    }
+        return {
+          sessionId: session.sessionId,
+          version: buildVersion,
+          builtRevision: buildVersion,
+          verification,
+          pages_layout: pagesLayout,
+          blob,
+          filename,
+        };
+      } catch (err) {
+        if (!isBuildCurrent()) {
+          throw makeObsoleteBuildError();
+        }
+        if (err instanceof Error) throw err;
+        throw new Error(
+          "Network error while building the PDF. Please check your connection and retry."
+        );
+      } finally {
+        if (session.inFlightBuild === buildPromise) {
+          session.inFlightBuild = null;
+          session.inFlightBuildSessionId = null;
+          session.inFlightBuildVersion = null;
+          session.building = false;
+        }
+        if (session.buildAbortController === controller) {
+          session.buildAbortController = null;
+        }
+      }
+    })();
+
+    session.inFlightBuild = buildPromise;
+    return buildPromise;
+  }
+
+  function buildAndRefreshPreview(checkData) {
+    return runBuild(checkData);
   }
 
   function downloadCachedPdf(checkData) {
     const session = getSession(checkData);
-    if (!session || !session.cachedBlob) return false;
+    if (
+      !session ||
+      session.disposed ||
+      session.builtRevision !== session.version ||
+      !session.cachedBlob
+    ) {
+      return false;
+    }
     const url = URL.createObjectURL(session.cachedBlob);
     const link = document.createElement("a");
     link.href = url;
@@ -636,19 +789,63 @@
     return "0.0";
   }
 
+  function toFiniteNumber(val) {
+    return typeof val === "number" && Number.isFinite(val) ? val : null;
+  }
+
   function getScoreNumber(scoreObj) {
     if (!scoreObj || typeof scoreObj !== "object") return null;
     const candidates = [scoreObj.overall_score, scoreObj.score, scoreObj.overall];
     for (const c of candidates) {
-      if (typeof c === "number" && !Number.isNaN(c)) return c;
+      if (typeof c === "number" && Number.isFinite(c)) return c;
     }
     return null;
   }
 
   function getLensesMap(scoreObj) {
-    if (!scoreObj || typeof scoreObj !== "object") return null;
-    if (scoreObj.lenses && typeof scoreObj.lenses === "object") return scoreObj.lenses;
+    if (!scoreObj || typeof scoreObj !== "object" || Array.isArray(scoreObj)) return null;
+    if (scoreObj.lenses && typeof scoreObj.lenses === "object" && !Array.isArray(scoreObj.lenses)) {
+      return scoreObj.lenses;
+    }
     return null;
+  }
+
+  function decodeVerification(v) {
+    const obj = v && typeof v === "object" && !Array.isArray(v) ? v : null;
+    let cidStatus = "unknown";
+    if (obj) {
+      if (obj.cid_clean === true) cidStatus = "clean";
+      else if (obj.cid_clean === false) cidStatus = "failed";
+    }
+    const pageCount = obj ? toFiniteNumber(obj.page_count) : null;
+    const tokenRetentionPct = obj ? toFiniteNumber(obj.token_retention_pct) : null;
+    const beforeOverall = obj ? getScoreNumber(obj.before_scores) : null;
+    const afterOverall = obj ? getScoreNumber(obj.after_scores) : null;
+    const afterLenses = obj ? getLensesMap(obj.after_scores) : null;
+    const deltaOverall = obj ? toFiniteNumber(obj.delta_overall) : null;
+    const deltaLenses =
+      obj &&
+      obj.delta_lenses &&
+      typeof obj.delta_lenses === "object" &&
+      !Array.isArray(obj.delta_lenses)
+        ? obj.delta_lenses
+        : null;
+    const warnings =
+      obj && Array.isArray(obj.warnings) ? obj.warnings.map((w) => String(w)) : [];
+
+    return {
+      valid: Boolean(obj),
+      cidStatus,
+      cidClean: cidStatus === "clean" ? true : cidStatus === "failed" ? false : null,
+      pageCount,
+      tokenRetentionPct,
+      beforeOverall,
+      afterOverall,
+      afterLenses,
+      deltaOverall,
+      deltaLenses,
+      warnings,
+    };
   }
 
   function normalizeSafeUrl(raw) {
@@ -1122,10 +1319,60 @@
     return true;
   }
 
+  function restoreBackgroundInert() {
+    for (const entry of savedInertStates) {
+      if (!entry || !entry.node) continue;
+      entry.node.inert = entry.hadInert;
+      if (!entry.hadInert && entry.inertAttr === null && typeof entry.node.removeAttribute === "function") {
+        entry.node.removeAttribute("inert");
+      }
+    }
+    savedInertStates = [];
+  }
+
+  function isolateBackgroundInert() {
+    if (savedInertStates.length > 0) return;
+    if (typeof document === "undefined" || !document.body || !document.body.children) return;
+    const children = Array.from(document.body.children);
+    for (const child of children) {
+      if (!child || child === backdropEl) continue;
+      const hadInert = Boolean(child.inert);
+      const inertAttr =
+        typeof child.getAttribute === "function" ? child.getAttribute("inert") : null;
+      savedInertStates.push({ node: child, hadInert, inertAttr });
+      child.inert = true;
+    }
+  }
+
+  function abortHeadlineRequest(session) {
+    if (!session) return;
+    session.headlineRequestId = (session.headlineRequestId || 0) + 1;
+    if (session.headlineAbortController) {
+      try {
+        session.headlineAbortController.abort();
+      } catch (_err) {
+        // ignore abort errors
+      }
+      session.headlineAbortController = null;
+    }
+  }
+
   function closeDrawer() {
-    if (!backdropEl) return;
-    backdropEl.hidden = true;
-    document.body.classList.remove("ats-studio-open");
+    activeDrawerInstanceId = ++drawerInstanceSeq;
+    const prevCheckData = activeCheckData;
+    activeCheckData = null;
+    if (prevCheckData && sessionStore.has(prevCheckData)) {
+      abortHeadlineRequest(sessionStore.get(prevCheckData));
+    }
+    if (backdropEl) {
+      backdropEl.hidden = true;
+    }
+    if (drawerEl) {
+      clearNode(drawerEl);
+    }
+    if (typeof document !== "undefined" && document.body && document.body.classList) {
+      document.body.classList.remove("ats-studio-open");
+    }
     if (keydownHandler) {
       document.removeEventListener("keydown", keydownHandler);
       keydownHandler = null;
@@ -1134,10 +1381,42 @@
       document.removeEventListener("ats-studio-state-change", stateChangeHandler);
       stateChangeHandler = null;
     }
-    if (triggerEl && typeof triggerEl.focus === "function") {
-      triggerEl.focus();
-    }
+    restoreBackgroundInert();
+    const toFocus = triggerEl;
     triggerEl = null;
+    if (toFocus && toFocus.isConnected !== false && typeof toFocus.focus === "function") {
+      toFocus.focus();
+    }
+  }
+
+  function disposeSession(checkData) {
+    if (!checkData || typeof checkData !== "object") return false;
+    const session = sessionStore.has(checkData) ? sessionStore.get(checkData) : null;
+    if (activeCheckData === checkData) {
+      closeDrawer();
+    }
+    if (!session) return false;
+    session.disposed = true;
+    abortHeadlineRequest(session);
+    if (session.buildAbortController) {
+      try {
+        session.buildAbortController.abort();
+      } catch (_err) {
+        // ignore abort errors
+      }
+      session.buildAbortController = null;
+    }
+    session.inFlightBuild = null;
+    session.inFlightBuildSessionId = null;
+    session.inFlightBuildVersion = null;
+    session.building = false;
+    session.builtRevision = null;
+    session.cachedBlob = null;
+    session.cachedVerification = null;
+    session.editedPagesLayout = null;
+    session.cachedFilename = DOWNLOAD_FILENAME;
+    sessionStore.delete(checkData);
+    return true;
   }
 
   function ensureDrawerShell() {
@@ -1200,36 +1479,44 @@
 
   function renderProofCard(container, verification, checkData) {
     clearNode(container);
-    if (!verification || typeof verification !== "object") {
-      container.hidden = true;
-      return;
-    }
+    const decoded = decodeVerification(verification);
 
     const head = el("div", "ats-studio-proof-head");
-    head.appendChild(el("strong", "ats-studio-proof-title", "Verified Clean-Room PDF"));
-
-    const badges = el("div", "ats-studio-proof-badges");
-    const cidClean = verification.cid_clean !== false;
-    badges.appendChild(
+    head.appendChild(
       el(
-        "span",
-        "ats-studio-badge " + (cidClean ? "ats-studio-badge--pass" : "ats-studio-badge--warn"),
-        cidClean ? "CID-Clean" : "CID Warning"
+        "strong",
+        "ats-studio-proof-title",
+        decoded.cidStatus === "clean" ? "Verified Clean-Room PDF" : "PDF Verification Check"
       )
     );
 
-    if (typeof verification.page_count === "number") {
+    const badges = el("div", "ats-studio-proof-badges");
+    const cidBadgeClass =
+      decoded.cidStatus === "clean"
+        ? "ats-studio-badge--pass"
+        : decoded.cidStatus === "failed"
+          ? "ats-studio-badge--warn"
+          : "ats-studio-badge--neutral";
+    const cidBadgeText =
+      decoded.cidStatus === "clean"
+        ? "CID-Clean"
+        : decoded.cidStatus === "failed"
+          ? "CID Failed"
+          : "CID Unknown";
+    badges.appendChild(el("span", "ats-studio-badge " + cidBadgeClass, cidBadgeText));
+
+    if (decoded.pageCount !== null) {
       const pagesLabel =
-        verification.page_count === 1 ? "1 page" : verification.page_count + " pages";
+        decoded.pageCount === 1 ? "1 page" : decoded.pageCount + " pages";
       badges.appendChild(el("span", "ats-studio-badge ats-studio-badge--neutral", pagesLabel));
     }
 
-    if (typeof verification.token_retention_pct === "number") {
+    if (decoded.tokenRetentionPct !== null) {
       badges.appendChild(
         el(
           "span",
           "ats-studio-badge ats-studio-badge--neutral",
-          verification.token_retention_pct.toFixed(1) + "% tokens kept"
+          decoded.tokenRetentionPct.toFixed(1) + "% tokens kept"
         )
       );
     }
@@ -1238,13 +1525,13 @@
     container.appendChild(head);
 
     const beforeScore =
-      getScoreNumber(verification.before_scores) ??
+      decoded.beforeOverall ??
       (typeof checkData?.score === "number" ? checkData.score : null) ??
       (typeof checkData?.overall_score === "number" ? checkData.overall_score : null);
-    const afterScore = getScoreNumber(verification.after_scores);
+    const afterScore = decoded.afterOverall;
     const deltaOverall =
-      typeof verification.delta_overall === "number"
-        ? verification.delta_overall
+      decoded.deltaOverall !== null
+        ? decoded.deltaOverall
         : beforeScore !== null && afterScore !== null
           ? Number((afterScore - beforeScore).toFixed(1))
           : null;
@@ -1269,19 +1556,22 @@
       container.appendChild(scoreRow);
     }
 
-    const afterLenses = getLensesMap(verification.after_scores);
-    const deltaLenses = verification.delta_lenses && typeof verification.delta_lenses === "object"
-      ? verification.delta_lenses
-      : null;
+    const afterLenses = decoded.afterLenses;
+    const deltaLenses = decoded.deltaLenses;
 
     if (afterLenses) {
       const grid = el("div", "ats-studio-lens-grid");
       for (const [key, label] of Object.entries(LENS_LABELS)) {
-        if (typeof afterLenses[key] !== "number") continue;
+        if (typeof afterLenses[key] !== "number" || !Number.isFinite(afterLenses[key])) continue;
         const item = el("div", "ats-studio-lens-item");
         item.appendChild(el("span", "ats-studio-lens-name", label));
         let valText = Math.round(afterLenses[key]) + "%";
-        if (deltaLenses && typeof deltaLenses[key] === "number" && deltaLenses[key] !== 0) {
+        if (
+          deltaLenses &&
+          typeof deltaLenses[key] === "number" &&
+          Number.isFinite(deltaLenses[key]) &&
+          deltaLenses[key] !== 0
+        ) {
           valText += " (" + formatDelta(deltaLenses[key]) + ")";
         }
         item.appendChild(el("span", "ats-studio-lens-val", valText));
@@ -1292,11 +1582,10 @@
       }
     }
 
-    const warnings = Array.isArray(verification.warnings) ? verification.warnings : [];
-    if (warnings.length > 0) {
+    if (decoded.warnings.length > 0) {
       const warnList = el("ul", "ats-studio-warn-list");
-      for (const w of warnings) {
-        warnList.appendChild(el("li", "", String(w)));
+      for (const w of decoded.warnings) {
+        warnList.appendChild(el("li", "", w));
       }
       container.appendChild(warnList);
     }
@@ -1304,11 +1593,26 @@
     container.hidden = false;
   }
 
-  function openStudio(checkData) {
+  function openStudio(checkData, options) {
     if (!checkData || !checkData.cv_ast) return;
 
+    const targetSection =
+      options && typeof options === "object" && typeof options.section === "string"
+        ? options.section.trim().toLowerCase()
+        : "";
+
     ensureDrawerShell();
-    triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const wasHidden = Boolean(backdropEl.hidden);
+    if (wasHidden) {
+      triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+
+    if (activeCheckData && activeCheckData !== checkData && sessionStore.has(activeCheckData)) {
+      abortHeadlineRequest(sessionStore.get(activeCheckData));
+    }
+    const drawerInstanceId = ++drawerInstanceSeq;
+    activeDrawerInstanceId = drawerInstanceId;
+    activeCheckData = checkData;
 
     const cvAstBundle = checkData.cv_ast;
     const baseAst = deepClone(cvAstBundle.ast || {});
@@ -1321,6 +1625,7 @@
 
     const state = getSession(checkData);
     if (!state) return;
+    abortHeadlineRequest(state);
 
     if (keydownHandler) {
       document.removeEventListener("keydown", keydownHandler);
@@ -1377,15 +1682,11 @@
     let downloadBtn = null;
     let buildBtn = null;
 
-    function invalidateBuildCache() {
-      state.version += 1;
-      state.cachedBlob = null;
-      state.cachedVerification = null;
-      state.editedPagesLayout = null;
+    function invalidateBuildCache(extraDetail) {
+      invalidateSessionCache(checkData, state, extraDetail);
       if (downloadBtn) downloadBtn.disabled = true;
       clearNode(proofCard);
       proofCard.hidden = true;
-      dispatchStudioStateChange(checkData, { type: "cache-invalidated" });
     }
 
     function showError(msg) {
@@ -1461,19 +1762,15 @@
     }
 
     const getJdText = () => {
-      let jdText = typeof checkData?.jd_text === "string" ? checkData.jd_text.trim() : "";
-      if (!jdText) {
-        const fullJdEl = document.getElementById("full-jd-text");
-        const jdOnlyEl = document.getElementById("jd-only-text");
-        jdText =
-          (fullJdEl && typeof fullJdEl.value === "string" ? fullJdEl.value.trim() : "") ||
-          (jdOnlyEl && typeof jdOnlyEl.value === "string" ? jdOnlyEl.value.trim() : "");
-      }
-      return jdText;
+      if (checkData?._check_mode === "cv") return "";
+      if (typeof checkData?.jd_text === "string") return checkData.jd_text.trim();
+      return "";
     };
 
     // 2.5 Headline / Target Role Alignment Card (above Safe Fixes)
     const headlineSection = el("section", "ats-studio-section ats-studio-headline-card");
+    headlineSection.setAttribute("data-studio-section", "headline");
+    headlineSection.tabIndex = -1;
     const headlineHead = el("div", "ats-studio-section-head");
     headlineHead.appendChild(el("h3", "ats-studio-section-title", "Target Role & Headline"));
     headlineHead.appendChild(
@@ -1496,7 +1793,8 @@
     headlineInput.value = state.headline;
     headlineInput.addEventListener("input", () => {
       state.headline = headlineInput.value;
-      invalidateBuildCache();
+      state.headlineFieldRevision += 1;
+      invalidateBuildCache({ changeKind: "headline-edit" });
     });
     headlineField.appendChild(headlineLbl);
     headlineField.appendChild(headlineInput);
@@ -1513,6 +1811,35 @@
       roleRow.appendChild(rolePill);
 
       const roleActions = el("div", "ats-studio-role-actions");
+      const pendingSuggestBox = el("div", "ats-studio-role-pending");
+      pendingSuggestBox.hidden = true;
+      const pendingSuggestText = el("span", "ats-studio-role-status");
+      const applySuggestBtn = el("button", "ats-studio-role-btn ats-studio-role-btn--ai", "Apply suggestion");
+      applySuggestBtn.type = "button";
+      const dismissSuggestBtn = el("button", "ats-studio-role-btn", "Dismiss");
+      dismissSuggestBtn.type = "button";
+      pendingSuggestBox.appendChild(pendingSuggestText);
+      pendingSuggestBox.appendChild(applySuggestBtn);
+      pendingSuggestBox.appendChild(dismissSuggestBtn);
+
+      let pendingSuggestedHeadline = "";
+      applySuggestBtn.addEventListener("click", () => {
+        if (!pendingSuggestedHeadline) return;
+        headlineInput.value = pendingSuggestedHeadline;
+        state.headline = pendingSuggestedHeadline;
+        state.headlineFieldRevision += 1;
+        pendingSuggestedHeadline = "";
+        pendingSuggestBox.hidden = true;
+        invalidateBuildCache({ changeKind: "headline-edit" });
+        roleStatus.textContent = "Suggestion applied";
+        roleStatus.hidden = false;
+        headlineInput.focus();
+      });
+      dismissSuggestBtn.addEventListener("click", () => {
+        pendingSuggestedHeadline = "";
+        pendingSuggestBox.hidden = true;
+      });
+
       let alignBtn = null;
       if (showAlignAction) {
         alignBtn = el("button", "ats-studio-role-btn", "Align Headline");
@@ -1522,8 +1849,11 @@
           if (!targetVal) return;
           headlineInput.value = targetVal;
           state.headline = targetVal;
+          state.headlineFieldRevision += 1;
           state.headlineAligned = true;
-          invalidateBuildCache();
+          pendingSuggestedHeadline = "";
+          pendingSuggestBox.hidden = true;
+          invalidateBuildCache({ changeKind: "headline-edit" });
           headlineInput.focus();
         });
         roleActions.appendChild(alignBtn);
@@ -1543,25 +1873,49 @@
             roleStatus.hidden = false;
             return;
           }
+          abortHeadlineRequest(state);
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          state.headlineAbortController = controller;
+          const reqDrawerId = drawerInstanceId;
+          const reqSessionId = state.sessionId;
+          const reqId = state.headlineRequestId;
+          const startFieldRevision = state.headlineFieldRevision;
+          const isSuggestCurrent = () =>
+            !state.disposed &&
+            sessionStore.get(checkData) === state &&
+            state.sessionId === reqSessionId &&
+            activeDrawerInstanceId === reqDrawerId &&
+            state.headlineRequestId === reqId &&
+            backdropEl &&
+            !backdropEl.hidden;
+
+          pendingSuggestedHeadline = "";
+          pendingSuggestBox.hidden = true;
           suggestBtn.disabled = true;
           suggestBtn.textContent = "Suggesting...";
           roleStatus.textContent = "";
           roleStatus.hidden = true;
           try {
-            const resp = await fetch(ROLE_ENDPOINT, {
+            const fetchOptions = {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 jd_text: jdText,
                 cv_headline: state.headline,
               }),
-            });
+            };
+            if (controller) {
+              fetchOptions.signal = controller.signal;
+            }
+            const resp = await fetch(ROLE_ENDPOINT, fetchOptions);
+            if (!isSuggestCurrent()) return;
             if (!resp.ok) {
               roleStatus.textContent = "Could not fetch FreeAI suggestion — edit headline directly.";
               roleStatus.hidden = false;
               return;
             }
             const data = await resp.json().catch(() => null);
+            if (!isSuggestCurrent()) return;
             const nextRole = data && typeof data.role === "string" ? data.role.trim() : "";
             const nextHeadline =
               (data && typeof data.suggested_headline === "string" ? data.suggested_headline.trim() : "") ||
@@ -1573,22 +1927,38 @@
             }
             if (nextHeadline) {
               state.suggestedHeadline = nextHeadline;
-              headlineInput.value = nextHeadline;
-              state.headline = nextHeadline;
-              invalidateBuildCache();
-              roleStatus.textContent =
-                data && data.source === "freeai" ? "Suggested with FreeAI" : "Suggested locally";
-              roleStatus.hidden = false;
+              if (state.headlineFieldRevision !== startFieldRevision) {
+                pendingSuggestedHeadline = nextHeadline;
+                pendingSuggestText.textContent = 'Suggestion ready: "' + nextHeadline + '"';
+                pendingSuggestBox.hidden = false;
+                roleStatus.textContent =
+                  "Your manual headline was kept. Apply the suggestion only if you want to replace it.";
+                roleStatus.hidden = false;
+              } else {
+                headlineInput.value = nextHeadline;
+                state.headline = nextHeadline;
+                state.headlineFieldRevision += 1;
+                invalidateBuildCache({ changeKind: "headline-suggest" });
+                roleStatus.textContent =
+                  data && data.source === "freeai" ? "Suggested with FreeAI" : "Suggested locally";
+                roleStatus.hidden = false;
+              }
             } else {
               roleStatus.textContent = "No clearer title found — edit headline directly.";
               roleStatus.hidden = false;
             }
-          } catch (_err) {
+          } catch (err) {
+            if (!isSuggestCurrent() || (err && err.name === "AbortError")) return;
             roleStatus.textContent = "Network issue — edit headline directly above.";
             roleStatus.hidden = false;
           } finally {
-            suggestBtn.disabled = false;
-            suggestBtn.textContent = "Suggest with FreeAI";
+            if (state.headlineAbortController === controller) {
+              state.headlineAbortController = null;
+            }
+            if (isSuggestCurrent()) {
+              suggestBtn.disabled = false;
+              suggestBtn.textContent = "Suggest with FreeAI";
+            }
           }
         });
         roleActions.appendChild(suggestBtn);
@@ -1596,12 +1966,15 @@
 
       roleRow.appendChild(roleActions);
       headlineSection.appendChild(roleRow);
+      headlineSection.appendChild(pendingSuggestBox);
       headlineSection.appendChild(roleStatus);
     }
     body.appendChild(headlineSection);
 
     // 2.6 Contact & Preserved Links (derived from final filtered build payload)
     const linksSection = el("section", "ats-studio-section");
+    linksSection.setAttribute("data-studio-section", "links");
+    linksSection.tabIndex = -1;
     const refreshPreservedLinks = () => {
       renderPreservedLinksSection(linksSection, checkData);
     };
@@ -1610,6 +1983,8 @@
 
     // 3. 1-Click Safe Auto-Fixes
     const fixesSection = el("section", "ats-studio-section");
+    fixesSection.setAttribute("data-studio-section", "fixes");
+    fixesSection.tabIndex = -1;
     const fixesHead = el("div", "ats-studio-section-head ats-studio-section-head--row");
     const fixesTitleWrap = el("div");
     fixesTitleWrap.appendChild(
@@ -1678,6 +2053,8 @@
 
     // 4. Honest Metric Prompts
     const metricSection = el("section", "ats-studio-section");
+    metricSection.setAttribute("data-studio-section", "metrics");
+    metricSection.tabIndex = -1;
     const metricHead = el("div", "ats-studio-section-head");
     metricHead.appendChild(
       el("h3", "ats-studio-section-title", "Honest Metric Prompts (" + metricPrompts.length + ")")
@@ -1743,6 +2120,8 @@
 
     // 5. Opt-In Missing JD Skills
     const skillsSection = el("section", "ats-studio-section");
+    skillsSection.setAttribute("data-studio-section", "skills");
+    skillsSection.tabIndex = -1;
     const skillsHead = el("div", "ats-studio-section-head");
     skillsHead.appendChild(
       el("h3", "ats-studio-section-title", "Opt-In Missing JD Skills (" + optInSkills.length + ")")
@@ -1921,6 +2300,14 @@
       placeBtn.addEventListener("click", async () => {
         const chosenSkills = Array.from(state.selectedSkills);
         if (chosenSkills.length === 0) return;
+        const reqDrawerId = drawerInstanceId;
+        const isPlaceCurrent = () =>
+          !state.disposed &&
+          sessionStore.get(checkData) === state &&
+          activeDrawerInstanceId === reqDrawerId &&
+          backdropEl &&
+          !backdropEl.hidden;
+
         placeBtn.disabled = true;
         placeBtn.textContent = "Placing skills...";
         placeStatus.textContent = "";
@@ -1940,7 +2327,7 @@
           }
           state.skillPlacementSource = "deterministic";
           renderSkillPlacements();
-          invalidateBuildCache();
+          invalidateBuildCache({ changeKind: "skill-placements" });
         };
 
         try {
@@ -1952,6 +2339,7 @@
               existing_groups: Array.isArray(baseAst.skill_groups) ? baseAst.skill_groups : [],
             }),
           });
+          if (!isPlaceCurrent()) return;
           if (!resp.ok) {
             applyFallbackPlacements();
             placeStatus.textContent = "Placed with default categories — adjust below if needed.";
@@ -1959,6 +2347,7 @@
             return;
           }
           const data = await resp.json().catch(() => null);
+          if (!isPlaceCurrent()) return;
           const placements = data && Array.isArray(data.placements) ? data.placements : [];
           if (placements.length === 0) {
             applyFallbackPlacements();
@@ -1977,14 +2366,17 @@
           }
           state.skillPlacementSource = typeof data.source === "string" ? data.source : "";
           renderSkillPlacements();
-          invalidateBuildCache();
+          invalidateBuildCache({ changeKind: "skill-placements" });
         } catch (_err) {
+          if (!isPlaceCurrent()) return;
           applyFallbackPlacements();
           placeStatus.textContent = "Placed locally — adjust categories below if needed.";
           placeStatus.hidden = false;
         } finally {
-          placeBtn.disabled = state.selectedSkills.size === 0;
-          placeBtn.textContent = "Place in Right Categories";
+          if (isPlaceCurrent()) {
+            placeBtn.disabled = state.selectedSkills.size === 0;
+            placeBtn.textContent = "Place in Right Categories";
+          }
         }
       });
 
@@ -1997,6 +2389,8 @@
 
     // 6. Template Controls (Density, Page Size, Accent Presets)
     const ctrlSection = el("section", "ats-studio-section");
+    ctrlSection.setAttribute("data-studio-section", "layout");
+    ctrlSection.tabIndex = -1;
     const ctrlHead = el("div", "ats-studio-section-head");
     ctrlHead.appendChild(el("h3", "ats-studio-section-title", "Layout & Template Controls"));
     ctrlHead.appendChild(
@@ -2106,20 +2500,26 @@
     drawerEl.appendChild(body);
 
     // Footer actions
+    const initialBuildState = getBuildState(checkData);
     const footer = el("div", "ats-studio-footer");
-    buildBtn = el("button", "pill-btn pill-btn--dark ats-studio-build-btn", "Build & Verify Clean ATS PDF");
+    buildBtn = el(
+      "button",
+      "pill-btn pill-btn--dark ats-studio-build-btn",
+      initialBuildState.building ? "Building & Verifying..." : "Build & Verify Clean ATS PDF"
+    );
     buildBtn.type = "button";
+    buildBtn.disabled = initialBuildState.building;
 
     downloadBtn = el("button", "pill-btn ats-studio-download-btn", "Download Edited PDF");
     downloadBtn.type = "button";
-    downloadBtn.disabled = !state.cachedBlob;
+    downloadBtn.disabled = !initialBuildState.isCurrent;
 
-    function assembleRequestPayload() {
-      return assembleBuildPayload(checkData);
+    if (initialBuildState.isCurrent) {
+      renderProofCard(proofCard, initialBuildState.cachedVerification, checkData);
     }
 
     buildBtn.addEventListener("click", async () => {
-      if (state.building) return;
+      if (state.disposed) return;
       clearError();
 
       // Block client-side if any metric input contains unfilled placeholder tokens
@@ -2136,62 +2536,35 @@
         }
       }
 
-      const buildVersion = state.version;
-      state.building = true;
+      const reqDrawerId = drawerInstanceId;
       buildBtn.disabled = true;
       buildBtn.textContent = "Building & Verifying...";
-      downloadBtn.disabled = true;
-      state.cachedBlob = null;
-      state.cachedVerification = null;
-      clearNode(proofCard);
-      proofCard.hidden = true;
 
       try {
-        const payload = assembleRequestPayload();
-        const res = await fetch(BUILD_ENDPOINT, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/pdf, application/json",
-          },
-          body: JSON.stringify(payload),
-        });
-
-        if (state.version !== buildVersion) {
-          return;
-        }
-
-        if (!res.ok) {
-          let errPayload = null;
-          try {
-            errPayload = await res.json();
-          } catch (_e) {
-            errPayload = null;
+        const result = await runBuild(checkData);
+        if (activeDrawerInstanceId !== reqDrawerId || state.disposed) return;
+        const currentBuildState = getBuildState(checkData);
+        downloadBtn.disabled = !currentBuildState.isCurrent;
+        if (currentBuildState.builtRevision === result.builtRevision) {
+          renderProofCard(proofCard, result.verification, checkData);
+          if (typeof proofCard.scrollIntoView === "function") {
+            proofCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
           }
-          showError(extractErrorMessage(res.status, errPayload));
-          return;
         }
-
-        const verification = parseVerificationHeader(res.headers.get("X-ATS-Verification"));
-        const pdfBlob = await res.blob();
-        if (state.version !== buildVersion) {
-          return;
-        }
-        state.cachedBlob = pdfBlob;
-        state.cachedVerification = verification;
-        downloadBtn.disabled = false;
-        dispatchStudioStateChange(checkData, { type: "pdf-built", verification });
-
-        renderProofCard(proofCard, verification, checkData);
-        proofCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      } catch (_netErr) {
-        if (state.version === buildVersion) {
-          showError("Network error while building the PDF. Please check your connection and retry.");
-        }
+      } catch (err) {
+        if (activeDrawerInstanceId !== reqDrawerId || state.disposed) return;
+        if (err && err.code === "OBSOLETE_BUILD") return;
+        showError(
+          err && err.message
+            ? err.message
+            : "Network error while building the PDF. Please check your connection and retry."
+        );
       } finally {
-        state.building = false;
-        buildBtn.disabled = false;
-        buildBtn.textContent = "Build & verify";
+        if (activeDrawerInstanceId === reqDrawerId && !state.disposed) {
+          const latest = getBuildState(checkData);
+          buildBtn.disabled = latest.building;
+          buildBtn.textContent = latest.building ? "Building & Verifying..." : "Build & verify";
+        }
       }
     });
 
@@ -2203,7 +2576,8 @@
     footer.appendChild(downloadBtn);
     drawerEl.appendChild(footer);
 
-    // Show drawer & bind Escape
+    // Show drawer, isolate background siblings, & bind Escape
+    isolateBackgroundInert();
     backdropEl.hidden = false;
     document.body.classList.add("ats-studio-open");
     keydownHandler = (evt) => {
@@ -2234,17 +2608,21 @@
     stateChangeHandler = (evt) => {
       const detail = evt && evt.detail ? evt.detail : null;
       if (!detail || detail.checkData !== checkData) return;
-      if (!state.cachedBlob) {
+      const latest = getBuildState(checkData);
+      if (detail.type === "cache-invalidated") {
         if (downloadBtn) downloadBtn.disabled = true;
         clearNode(proofCard);
         proofCard.hidden = true;
-      }
-      if (
-        detail.type === "metric-edit" ||
-        detail.type === "metric-undo" ||
-        detail.type === "cache-invalidated"
-      ) {
         refreshPreservedLinks();
+      } else if (detail.type === "build-complete") {
+        if (downloadBtn) downloadBtn.disabled = !latest.isCurrent;
+        if (latest.builtRevision === latest.version) {
+          renderProofCard(proofCard, detail.verification, checkData);
+        }
+      } else if (!latest.isCurrent) {
+        if (downloadBtn) downloadBtn.disabled = true;
+        clearNode(proofCard);
+        proofCard.hidden = true;
       }
       if (detail.id !== undefined && placeholderWarnMap.has(detail.id)) {
         const refs = placeholderWarnMap.get(detail.id);
@@ -2258,13 +2636,43 @@
       }
     };
     document.addEventListener("ats-studio-state-change", stateChangeHandler);
-    drawerEl.focus();
+
+    const sectionMap = {
+      headline: headlineSection,
+      links: linksSection,
+      fixes: fixesSection,
+      metrics: metricSection,
+      skills: skillsSection,
+      layout: ctrlSection,
+    };
+    const focusTargetSection = targetSection && sectionMap[targetSection] ? sectionMap[targetSection] : null;
+    if (focusTargetSection) {
+      if (typeof focusTargetSection.scrollIntoView === "function") {
+        focusTargetSection.scrollIntoView({ behavior: "auto", block: "start" });
+      }
+      const firstControl =
+        typeof focusTargetSection.querySelector === "function"
+          ? focusTargetSection.querySelector(
+              'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [href]'
+            )
+          : null;
+      if (firstControl && typeof firstControl.focus === "function") {
+        firstControl.focus();
+      } else if (typeof focusTargetSection.focus === "function") {
+        focusTargetSection.focus();
+      }
+    } else {
+      drawerEl.focus();
+    }
   }
 
   window.AtsFixStudio = {
     open: openStudio,
     close: closeDrawer,
+    disposeSession,
     getSession,
+    getBuildState,
+    decodeVerification,
     getMetricPrompt,
     getAllMetricPrompts,
     getMetricEdit,

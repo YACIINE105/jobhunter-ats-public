@@ -7,6 +7,30 @@ const INLINE_PLACEHOLDER_RE =
 
 let activePreviewStudioCleanup = null;
 
+let currentCheckData = null;
+let hasInlineDraft = () => false;
+const copyTimers = new Set();
+const frameIds = new Set();
+
+export function hasDirtyDraft() {
+  if (!currentCheckData) return false;
+  return hasInlineDraft();
+}
+
+export function disposePreview() {
+  const data = currentCheckData;
+  currentCheckData = null;
+  hasInlineDraft = () => false;
+  for (const timer of copyTimers) clearTimeout(timer);
+  copyTimers.clear();
+  for (const id of frameIds) cancelAnimationFrame(id);
+  frameIds.clear();
+  cleanupActivePreviewStudioListener();
+  if (data) window.AtsFixStudio?.disposeSession?.(data);
+}
+
+window.AtsRender = { hasDirtyDraft, disposePreview };
+
 function cleanupActivePreviewStudioListener() {
   if (typeof activePreviewStudioCleanup === "function") {
     const fn = activePreviewStudioCleanup;
@@ -41,7 +65,7 @@ function setSharedMetricEdit(checkData, promptId, value, fallbackMap) {
   if (!promptId) return false;
   if (window.AtsFixStudio && typeof window.AtsFixStudio.setMetricEdit === "function") {
     const accepted = window.AtsFixStudio.setMetricEdit(checkData, promptId, value);
-    if (!accepted) return false;
+    return Boolean(accepted);
   }
   if (value === null || value === undefined) {
     fallbackMap.delete(promptId);
@@ -171,6 +195,9 @@ function createClearResultsButton(container) {
   const btn = el("button", "ats-clear-btn", "Clear results");
   btn.type = "button";
   btn.addEventListener("click", () => {
+    const applied = currentCheckData && window.AtsFixStudio?.getAppliedSummaryCounts?.(currentCheckData)?.total;
+    if ((hasDirtyDraft() || applied) && !window.confirm("Discard your edits and clear the report?")) return;
+    disposePreview();
     clearNode(container);
     container.hidden = true;
   });
@@ -405,9 +432,12 @@ function createActionPlanCard(items) {
           await navigator.clipboard.writeText(text);
         }
         copyBtn.textContent = "Copied!";
-        setTimeout(() => {
+        if (!copyBtn.isConnected) return;
+        const timer = setTimeout(() => {
+          copyTimers.delete(timer);
           copyBtn.textContent = "Copy Action Plan";
         }, 1800);
+        copyTimers.add(timer);
       } catch {
         copyBtn.textContent = "Copy failed";
       }
@@ -828,7 +858,11 @@ function renderPdfPagesView(
 
     pageCard.appendChild(svg);
     stack.appendChild(pageCard);
-    requestAnimationFrame(() => fitOverlappingSvgWords(svg));
+    const frame = requestAnimationFrame(() => {
+      frameIds.delete(frame);
+      fitOverlappingSvgWords(svg);
+    });
+    frameIds.add(frame);
   });
 
   const applyFilter = (mode) => {
@@ -884,9 +918,41 @@ function renderPdfPagesView(
   };
 }
 
+// Match words in sequence, including duplicates. Bound work for pasted documents.
+function renderWordDiff(target, before, after) {
+  const words = before.match(/\S+/g) || [];
+  const tokens = after.split(/(\s+)/);
+  const next = after.match(/\S+/g) || [];
+  const unchanged = new Set();
+  if (words.length * next.length <= 100000 && words.length && next.length) {
+    const rows = Array.from({ length: words.length + 1 }, () => new Uint32Array(next.length + 1));
+    for (let i = words.length - 1; i >= 0; i--) {
+      for (let j = next.length - 1; j >= 0; j--) {
+        rows[i][j] = words[i] === next[j] ? 1 + rows[i + 1][j + 1]
+          : Math.max(rows[i + 1][j], rows[i][j + 1]);
+      }
+    }
+    for (let i = 0, j = 0; i < words.length && j < next.length;) {
+      if (words[i] === next[j]) {
+        unchanged.add(j++);
+        i++;
+      } else if (rows[i + 1][j] >= rows[i][j + 1]) i++;
+      else j++;
+    }
+  }
+  const fragment = document.createDocumentFragment();
+  let index = 0;
+  for (const token of tokens) {
+    if (!token) continue;
+    if (!token.trim() || unchanged.has(index++)) fragment.appendChild(document.createTextNode(token));
+    else fragment.appendChild(el("ins", "", token));
+  }
+  target.replaceChildren(fragment);
+}
+
 function createStudioOpenButton(checkData, onBeforeOpen = null) {
   if (!checkData || !checkData.cv_ast) return null;
-  const btn = el("button", "pill-btn pill-btn--dark ats-open-studio-btn", "Fix & Download ATS PDF");
+  const btn = el("button", "pill-btn ats-open-studio-btn", "PDF settings & fixes");
   btn.type = "button";
   btn.id = "ats-open-studio-btn";
   btn.addEventListener("click", () => {
@@ -894,13 +960,13 @@ function createStudioOpenButton(checkData, onBeforeOpen = null) {
       return;
     }
     if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
-      window.AtsFixStudio.open(checkData);
+      window.AtsFixStudio.open(checkData, { section: "layout" });
     }
   });
   return btn;
 }
 
-function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
+function createCvPreviewCard(preview, modeLabel = "full", checkData = null, syncScore = null) {
   const hasPdfPages = Array.isArray(preview?.pages_layout) && preview.pages_layout.length > 0;
   const hasLines = Array.isArray(preview?.lines) && preview.lines.length > 0;
   if (!preview || (!hasPdfPages && !hasLines)) {
@@ -1232,25 +1298,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
   const card = el("section", "ats-card ats-cvp-card");
 
-  const head = el("div", "ats-card-header");
-  const titleWrap = el("div");
-  const cardTitle =
-    modeLabel === "cv"
-      ? "Annotated CV Preview — CV Self-Check"
-      : "Annotated CV Preview — Where to Edit";
-  titleWrap.appendChild(el("h3", "ats-card-title", cardTitle));
-  const subParts = [pluralize(editCount, "edit point")];
-  if (matchedCount > 0) {
-    subParts.push(pluralize(matchedCount, "matched skill"));
-  }
-  titleWrap.appendChild(
-    el(
-      "p",
-      "ats-card-sub",
-      `${subParts.join(" · ")} — click any highlight or note to jump to that line.`
-    )
-  );
-  head.appendChild(titleWrap);
+  const title = el("h3", "sr-only", modeLabel === "cv" ? "CV Self-Check preview" : "Annotated CV Preview");
+  card.appendChild(title);
+  let disposed = false;
   let activeInlineEditor = null;
   const guardBeforeStudioOpen = (localDirtyWarn = null) => {
     if (activeInlineEditor && activeInlineEditor.isDirty()) {
@@ -1263,20 +1313,19 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
   const headerActions = el("div", "ats-cvp-header-actions");
   let applyRefreshBtn = null;
-  let headerDownloadBtn = null;
   let isRefreshingCv = false;
 
   if (checkData && checkData.cv_ast) {
     applyRefreshBtn = el(
       "button",
       "pill-btn ats-apply-all-refresh-btn",
-      "Apply All Edits & Refresh CV"
+      "Review edits"
     );
     applyRefreshBtn.type = "button";
     applyRefreshBtn.id = "ats-apply-all-refresh-btn";
     headerActions.appendChild(applyRefreshBtn);
 
-    headerDownloadBtn = el(
+    const headerDownloadBtn = el(
       "button",
       "pill-btn ats-header-download-btn",
       "Download Edited PDF"
@@ -1284,23 +1333,18 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     headerDownloadBtn.type = "button";
     headerDownloadBtn.id = "ats-header-download-btn";
     headerDownloadBtn.hidden = true;
-    headerDownloadBtn.addEventListener("click", () => {
-      if (window.AtsFixStudio && typeof window.AtsFixStudio.downloadCachedPdf === "function") {
-        window.AtsFixStudio.downloadCachedPdf(checkData);
-      }
-    });
+    headerDownloadBtn.disabled = true;
     headerActions.appendChild(headerDownloadBtn);
   }
 
-  const studioBtn = createStudioOpenButton(checkData, () => guardBeforeStudioOpen());
+  const studioBtn = createStudioOpenButton(checkData, () => {
+    if (!guardBeforeStudioOpen()) return false;
+    activeInlineEditor?.close();
+    return true;
+  });
   if (studioBtn) {
     headerActions.appendChild(studioBtn);
   }
-  if (headerActions.childNodes.length > 0) {
-    head.appendChild(headerActions);
-  }
-  card.appendChild(head);
-
   const toolbar = el("div", "ats-cvp-toolbar");
   const filters = el("div", "ats-cvp-filters");
   filters.setAttribute("role", "group");
@@ -1308,7 +1352,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
   const filterDefs = [
     { key: "all", label: "All" },
-    { key: "edit", label: `Edits Needed (${editCount})` },
+    { key: "edit", label: `Edits (${editCount})` },
   ];
   if (matchedCount > 0) {
     filterDefs.push({ key: "good", label: `Matched (${matchedCount})` });
@@ -1324,23 +1368,14 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   }
   toolbar.appendChild(filters);
 
-  const legend = el("div", "ats-cvp-legend");
-  const legendDefs = [{ cls: "edit", label: "Edit needed" }];
-  if (matchedCount > 0) {
-    legendDefs.push({ cls: "good", label: "Matched skill" });
+  for (const btn of filterBtns) {
+    if (btn.dataset.filter === "all") continue;
+    const symbol = el("span", "ats-filter-symbol", btn.dataset.filter === "edit" ? "✎" : "✓");
+    symbol.setAttribute("aria-hidden", "true");
+    btn.prepend(symbol);
   }
-  if (orderedHints.length > 0) {
-    legendDefs.push({ cls: "insert", label: "Insertion point" });
-  }
-  for (const ld of legendDefs) {
-    const item = el("span", "ats-cvp-legend-item");
-    const swatch = el("span", `ats-cvp-swatch ats-cvp-swatch--${ld.cls}`);
-    swatch.setAttribute("aria-hidden", "true");
-    item.appendChild(swatch);
-    item.appendChild(document.createTextNode(ld.label));
-    legend.appendChild(item);
-  }
-  toolbar.appendChild(legend);
+  const revision = el("span", "ats-revision", "Original");
+  toolbar.appendChild(revision);
   card.appendChild(toolbar);
 
   const split = el("div", "ats-cvp-split");
@@ -1360,19 +1395,19 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   const modeToggle = el("div", "ats-cvp-mode-toggle");
   modeToggle.setAttribute("role", "group");
   modeToggle.setAttribute("aria-label", "CV preview version");
-  modeToggle.hidden = true;
+  modeToggle.hidden = !applyRefreshBtn;
 
   const origModeBtn = el("button", "ats-cvp-mode-btn is-active", "Original CV");
   origModeBtn.type = "button";
   origModeBtn.setAttribute("aria-pressed", "true");
 
-  const editedModeBtn = el("button", "ats-cvp-mode-btn", "Edited CV (Refreshed)");
+  const editedModeBtn = el("button", "ats-cvp-mode-btn", "Edited CV");
   editedModeBtn.type = "button";
   editedModeBtn.setAttribute("aria-pressed", "false");
 
   modeToggle.appendChild(origModeBtn);
   modeToggle.appendChild(editedModeBtn);
-  paperCol.appendChild(modeToggle);
+  toolbar.append(modeToggle, headerActions);
 
   const origPaperHost = el("div", "ats-cvp-paper-host");
   const editedPaperHost = el("div", "ats-cvp-paper-host");
@@ -1390,8 +1425,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     editedModeBtn.setAttribute("aria-pressed", showEdited ? "true" : "false");
   };
 
-  origModeBtn.addEventListener("click", () => setPaperMode("original"));
-  editedModeBtn.addEventListener("click", () => setPaperMode("edited"));
+  origModeBtn.addEventListener("click", () => syncHeaderRefreshState("original"));
+  editedModeBtn.addEventListener("click", () => syncHeaderRefreshState("edited"));
 
   const renderDeltaBanner = (verification) => {
     while (deltaBanner.firstChild) { deltaBanner.removeChild(deltaBanner.firstChild); }
@@ -1442,12 +1477,13 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     deltaBanner.appendChild(scoreBlock);
 
     const badges = el("div", "ats-cvp-delta-badges");
-    const cidClean = verification.cid_clean !== false;
+    const cidStatus = window.AtsFixStudio?.decodeVerification?.(verification)?.cidStatus;
+    const cidClean = cidStatus === "clean";
     badges.appendChild(
       el(
         "span",
         `ats-cvp-delta-badge ${cidClean ? "ats-cvp-delta-badge--pass" : "ats-cvp-delta-badge--warn"}`,
-        cidClean ? "CID-Clean" : "CID Warning"
+        cidClean ? "CID-Clean" : cidStatus === "unknown" || !cidStatus ? "CID unverified" : "CID Warning"
       )
     );
     if (typeof verification.page_count === "number") {
@@ -1472,73 +1508,92 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     deltaBanner.hidden = false;
   };
 
-  const syncHeaderRefreshState = () => {
-    if (!applyRefreshBtn) return;
-    const studio = window.AtsFixStudio;
-    const counts =
-      studio && typeof studio.getAppliedSummaryCounts === "function"
-        ? studio.getAppliedSummaryCounts(checkData)
-        : { bullets: 0, skills: 0, total: 0 };
-    if (!isRefreshingCv) {
-      applyRefreshBtn.textContent =
-        counts.total > 0
-          ? `Apply All Edits & Refresh CV (${counts.total})`
-          : "Apply All Edits & Refresh CV";
+  const readBuild = () => window.AtsFixStudio?.getBuildState?.(checkData) || {};
+  let visibleRevision = null;
+  let visibleBlob = null;
+  let outdated = false;
+  const canPreview = (state) => state.isCurrent && state.builtRevision === state.version &&
+    state.cachedBlob && Array.isArray(state.editedPagesLayout) && state.editedPagesLayout.length > 0;
+
+  const syncHeaderRefreshState = (requestedMode) => {
+    if (!applyRefreshBtn || disposed) return;
+    const state = readBuild();
+    const count = state.pendingCount ?? window.AtsFixStudio?.getAppliedSummaryCounts?.(checkData)?.total ?? 0;
+    const available = Boolean(canPreview(state));
+    if (!available) {
+      if (visibleRevision !== null || state.isCurrent || state.cachedBlob) outdated = true;
+      visibleRevision = null;
+      visibleBlob = null;
+      clearNode(editedPaperHost);
+    } else if (visibleRevision !== state.version || visibleBlob !== state.cachedBlob) {
+      const view = renderPdfPagesView(
+        { pages_layout: state.editedPagesLayout, insertion_hints: [] },
+        { pageLabelPrefix: "Edited CV", layoutBadge: "Clean-Room ATS PDF" }
+      );
+      editedPaperHost.replaceChildren(view.root);
+      visibleRevision = state.version;
+      visibleBlob = state.cachedBlob;
+      outdated = false;
+      renderDeltaBanner(state.cachedVerification || {});
     }
-    if (headerDownloadBtn) {
-      const session =
-        studio && typeof studio.getSession === "function" ? studio.getSession(checkData) : null;
-      const hasBlob = Boolean(session && session.cachedBlob);
-      headerDownloadBtn.hidden = !hasBlob;
-      headerDownloadBtn.disabled = !hasBlob;
-    }
+    const edited = available && (requestedMode ? requestedMode === "edited" : !editedPaperHost.hidden);
+    setPaperMode(edited ? "edited" : "original");
+    editedModeBtn.disabled = !available;
+    deltaBanner.hidden = !edited;
+    revision.textContent = edited ? `Edited · rev ${visibleRevision}`
+      : !available && (outdated || count) ? "Outdated — refresh needed" : "Original";
+    syncScore?.(edited ? state : null);
+    studioBtn.textContent = count ? `PDF settings & fixes (${count})` : "PDF settings & fixes";
+    applyRefreshBtn.disabled = isRefreshingCv;
+    applyRefreshBtn.textContent = isRefreshingCv ? "Refreshing PDF…"
+      : edited ? "Download Edited PDF" : available ? "View Edited CV"
+      : count || outdated ? `Refresh PDF (${count})` : "Review edits";
   };
 
-  if (applyRefreshBtn) {
-    applyRefreshBtn.addEventListener("click", async () => {
-      if (isRefreshingCv) return;
-      if (!guardBeforeStudioOpen()) return;
-      const studio = window.AtsFixStudio;
-      if (!studio || typeof studio.buildAndRefreshPreview !== "function") return;
+  const showBuildError = (message) => {
+    const retry = el("button", "ats-inline-action-btn", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => applyRefreshBtn.click());
+    refreshErrorEl.replaceChildren(document.createTextNode(message), retry);
+    refreshErrorEl.hidden = false;
+  };
 
-      isRefreshingCv = true;
-      applyRefreshBtn.disabled = true;
-      applyRefreshBtn.textContent = "Refreshing CV...";
-      refreshErrorEl.hidden = true;
-      refreshErrorEl.textContent = "";
-
-      try {
-        const result = await studio.buildAndRefreshPreview(checkData);
-        renderDeltaBanner(result.verification);
-
-        while (editedPaperHost.firstChild) {
-          editedPaperHost.removeChild(editedPaperHost.firstChild);
-        }
-        const editedPages = Array.isArray(result.pages_layout) ? result.pages_layout : [];
-        if (editedPages.length > 0) {
-          const editedPdfView = renderPdfPagesView(
-            { pages_layout: editedPages, insertion_hints: [] },
-            { pageLabelPrefix: "Edited CV", layoutBadge: "Clean-Room ATS PDF" }
-          );
-          editedPaperHost.appendChild(editedPdfView.root);
-          modeToggle.hidden = false;
-          setPaperMode("edited");
-        }
-        if (headerDownloadBtn) {
-          headerDownloadBtn.hidden = false;
-          headerDownloadBtn.disabled = false;
-        }
-      } catch (err) {
-        refreshErrorEl.textContent =
-          err && err.message ? err.message : "Could not build refreshed CV PDF. Please try again.";
-        refreshErrorEl.hidden = false;
-      } finally {
-        isRefreshingCv = false;
-        applyRefreshBtn.disabled = false;
-        syncHeaderRefreshState();
+  applyRefreshBtn?.addEventListener("click", async () => {
+    if (isRefreshingCv || !guardBeforeStudioOpen()) return;
+    const studio = window.AtsFixStudio;
+    const state = readBuild();
+    if (canPreview(state)) {
+      if (!editedPaperHost.hidden && visibleRevision === state.version && visibleBlob === state.cachedBlob) {
+        studio.downloadCachedPdf(checkData);
+      } else {
+        syncHeaderRefreshState("edited");
       }
-    });
-  }
+      return;
+    }
+    if (!outdated && !(state.pendingCount ?? studio?.getAppliedSummaryCounts?.(checkData)?.total)) {
+      const first = railItems.find(item => openers.has(item.id));
+      if (!first) return studioBtn.click();
+      applyFilter("all");
+      activateItem(first.id, { scrollPaper: true, scrollRail: true });
+      return;
+    }
+    isRefreshingCv = true;
+    refreshErrorEl.hidden = true;
+    syncHeaderRefreshState();
+    try {
+      await studio.buildAndRefreshPreview(checkData);
+      if (disposed || readBuild().version !== state.version) return;
+      syncHeaderRefreshState("edited");
+      if (!canPreview(readBuild())) showBuildError("Edited pages unavailable. ");
+    } catch (err) {
+      if (!disposed && readBuild().version === state.version) {
+        showBuildError(err?.message || "Could not build the PDF. ");
+      }
+    } finally {
+      isRefreshingCv = false;
+      syncHeaderRefreshState();
+    }
+  });
 
   split.appendChild(paperCol);
   split.appendChild(rail);
@@ -1553,13 +1608,60 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   const insertPinEls = [];
   const noteEls = [];
 
+  const openers = new Map();
+  const skillDrafts = new Set();
+  const sheet = el("dialog", "ats-edit-sheet");
+  sheet.setAttribute("aria-label", "Review CV edit");
+  const dismiss = el("button", "ats-inline-action-btn", "Close");
+  dismiss.type = "button";
+  sheet.appendChild(dismiss);
+  card.appendChild(sheet);
+  let sheetAnchor = null;
+  const closeSheet = (restoreFocus) => {
+    if (!sheetAnchor) return;
+    const { marker, row, id } = sheetAnchor;
+    sheetAnchor = null;
+    sheet.close();
+    marker.replaceWith(row);
+    if (restoreFocus) {
+      const targets = pdfView?.targetMap.get(id);
+      const pin = targets?.find(node => node.classList.contains("ats-svg-pin-group"))
+        || targets?.find(node => node.tabIndex >= 0)
+        || targetElByItemId.get(id) || row.querySelector("button");
+      pin?.focus();
+    }
+  };
+  const showSheet = (row, id) => {
+    if (!window.matchMedia?.("(max-width: 768px)").matches || sheetAnchor || !sheet.showModal) return;
+    const marker = document.createComment("Editor position");
+    row.replaceWith(marker);
+    sheetAnchor = { marker, row, id };
+    sheet.appendChild(row);
+    sheet.showModal();
+    sheet.scrollTop = 0;
+  };
+  const dismissEditor = () => {
+    if (!guardBeforeStudioOpen()) return;
+    activeInlineEditor?.close(true);
+  };
+  dismiss.addEventListener("click", dismissEditor);
+  sheet.addEventListener("cancel", event => {
+    event.preventDefault();
+    dismissEditor();
+  });
+  rail.addEventListener("keydown", event => {
+    if (event.key === "Escape") dismissEditor();
+  });
+
   let pdfView = null;
   let activeElements = [];
   const activateItem = (itemIds, { scrollPaper = false, scrollRail = false } = {}) => {
-    if (scrollPaper && origPaperHost.hidden) {
-      setPaperMode("original");
-    }
     const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
+    if (activeInlineEditor && !ids.includes(activeInlineEditor.itemId)) {
+      if (!guardBeforeStudioOpen()) return;
+      activeInlineEditor.close();
+    }
+    if (scrollPaper && origPaperHost.hidden) syncHeaderRefreshState("original");
     for (const node of activeElements) {
       node.classList.remove("is-active");
     }
@@ -1617,6 +1719,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         }
       }
     }
+    openers.get(ids[0])?.();
   };
 
   const renderInsertPin = (hint) => {
@@ -1851,11 +1954,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     return ready;
   };
 
-  let batchXyzBar = null;
   let updateBatchReadyState = () => {};
 
   if (metricPromptMap.size > 0) {
-    batchXyzBar = el("div", "ats-batch-xyz-bar");
+    const batchXyzBar = el("div", "ats-batch-xyz-bar");
     const analyzeBtn = el("button", "ats-batch-xyz-btn", "Analyze All Bullets (AI)");
     analyzeBtn.type = "button";
     const enhanceBtn = el(
@@ -1883,7 +1985,11 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     batchXyzBar.appendChild(batchCancelBtn);
     batchXyzBar.appendChild(batchTimerEl);
     batchXyzBar.appendChild(batchStatusEl);
-    rail.appendChild(batchXyzBar);
+    const tools = el("details", "ats-ai-tools-menu");
+    tools.append(el("summary", "", "AI tools"), batchXyzBar);
+    batchXyzBar.prepend(el("p", "ats-ai-hint",
+      "Analyze up to 32 bullets. Fill missing fields in Guide me (XYZ) or supply an achievement and metric to enable enhancement. Skipped bullets are excluded."));
+    toolbar.appendChild(tools);
 
     let batchInFlight = false;
     let batchController = null;
@@ -1897,6 +2003,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     };
 
     updateBatchReadyState = () => {
+      if (disposed) return;
       const readyCount = getBatchReadyRewriteItems().length;
       enhanceBtn.disabled = batchInFlight || readyCount === 0;
       enhanceBtn.textContent =
@@ -1904,6 +2011,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           ? `Enhance Ready Bullets (AI) (${readyCount})`
           : "Enhance Ready Bullets (AI)";
     };
+
+    cardSyncCallbacks.push(updateBatchReadyState);
 
     const finishBatchOp = () => {
       stopTimer(batchTimerId);
@@ -1959,6 +2068,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           return;
         }
         const data = await resp.json().catch(() => null);
+        if (disposed || batchController?.signal.aborted) return;
         const items = data && Array.isArray(data.items) ? data.items : [];
         let missingCount = 0;
         for (const row of items) {
@@ -2004,6 +2114,19 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       const items = getBatchReadyRewriteItems().slice(0, 32);
       if (items.length === 0) return;
 
+      const dispatchSnapshots = new Map();
+      for (const item of items) {
+        const pid = String(item.id);
+        dispatchSnapshots.set(pid, {
+          edit: getSharedMetricEdit(checkData, pid, localMetricFallback) || "",
+          skipped: Boolean(
+            window.AtsFixStudio &&
+              typeof window.AtsFixStudio.isPromptSkipped === "function" &&
+              window.AtsFixStudio.isPromptSkipped(checkData, pid)
+          ),
+        });
+      }
+
       batchInFlight = true;
       analyzeBtn.disabled = true;
       enhanceBtn.disabled = true;
@@ -2031,12 +2154,31 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           return;
         }
         const data = await resp.json().catch(() => null);
+        if (disposed || batchController?.signal.aborted) return;
         const outItems = data && Array.isArray(data.items) ? data.items : [];
         let appliedCount = 0;
+        let skippedModifiedCount = 0;
         const appliedIds = new Set();
         for (const row of outItems) {
           if (!row || !row.id || row.verified === false) continue;
           const pid = String(row.id);
+          if (activeInlineEditor?.promptId === pid && activeInlineEditor.isDirty()) {
+            skippedModifiedCount += 1;
+            continue;
+          }
+          const snap = dispatchSnapshots.get(pid);
+          if (snap) {
+            const currentEdit = getSharedMetricEdit(checkData, pid, localMetricFallback) || "";
+            const currentSkipped = Boolean(
+              window.AtsFixStudio &&
+                typeof window.AtsFixStudio.isPromptSkipped === "function" &&
+                window.AtsFixStudio.isPromptSkipped(checkData, pid)
+            );
+            if (currentEdit !== snap.edit || currentSkipped !== snap.skipped) {
+              skippedModifiedCount += 1;
+              continue;
+            }
+          }
           const bullet = typeof row.bullet === "string" ? row.bullet.trim() : "";
           if (!bullet || INLINE_PLACEHOLDER_RE.test(bullet)) continue;
           const saved = setSharedMetricEdit(checkData, pid, bullet, localMetricFallback);
@@ -2059,9 +2201,11 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         }
         setBatchStatus(
           appliedCount > 0
-            ? `Enhanced & applied ${pluralize(appliedCount, "bullet")}`
-            : "No verified enhancements returned.",
-          appliedCount > 0 ? "done" : "error"
+            ? `Enhanced & applied ${pluralize(appliedCount, "bullet")}${skippedModifiedCount > 0 ? ` (${skippedModifiedCount} manually edited kept)` : ""}`
+            : skippedModifiedCount > 0
+              ? `Kept ${pluralize(skippedModifiedCount, "manually edited bullet")}.`
+              : "No verified enhancements returned.",
+          appliedCount > 0 || skippedModifiedCount > 0 ? "done" : "error"
         );
       } catch (err) {
         if (err && err.name === "AbortError") {
@@ -2076,7 +2220,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   }
 
   const clearDirtyWarnings = () => {
-    for (const banner of rail.querySelectorAll(".ats-inline-dirty-warn")) {
+    for (const banner of card.querySelectorAll(".ats-inline-dirty-warn")) {
       banner.hidden = true;
     }
   };
@@ -2157,8 +2301,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       insertBuildShortcut.type = "button";
       insertBuildShortcut.hidden = true;
       insertBuildShortcut.addEventListener("click", () => {
+        if (!guardBeforeStudioOpen()) return;
+        activeInlineEditor?.close();
         if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
-          window.AtsFixStudio.open(checkData);
+          window.AtsFixStudio.open(checkData, { section: "skills" });
         }
       });
       cardActions.appendChild(insertBuildShortcut);
@@ -2457,6 +2603,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             return;
           }
           const data = await resp.json().catch(() => null);
+          if (disposed || placeController?.signal.aborted) return;
           const placements = data && Array.isArray(data.placements) ? data.placements : [];
           if (placements.length === 0) {
             applyFallbackPlacements();
@@ -2560,24 +2707,46 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         }
         if (appliedOk) {
           renderAppliedSkillsSummary(placementsToApply);
-          insertPanel.hidden = true;
-          addSkillsToggle.setAttribute("aria-expanded", "false");
-          insertBuildShortcut.focus();
+          skillDrafts.delete(item.id);
+          activeInlineEditor?.close(true);
         }
       });
 
+      insertPanel.addEventListener("input", () => skillDrafts.add(item.id));
       insertPanel.appendChild(chipsWrap);
       insertPanel.appendChild(placeActions);
       insertPanel.appendChild(previewList);
       insertPanel.appendChild(applyRow);
 
+      navBtn.setAttribute("aria-expanded", "false");
+      openers.set(item.id, () => {
+        if (!insertPanel.hidden) return;
+        insertPanel.hidden = false;
+        insertArticle.classList.add("is-editing");
+        navBtn.setAttribute("aria-expanded", "true");
+        addSkillsToggle.setAttribute("aria-expanded", "true");
+        addSkillsToggle.textContent = "Close skills";
+        showSheet(insertArticle, item.id);
+        activeInlineEditor = {
+          itemId: item.id,
+          // Selections persist in the panel when switching rows.
+          isDirty: () => false,
+          close: (restoreFocus = false) => {
+            activeInlineEditor = null;
+            insertPanel.hidden = true;
+            insertArticle.classList.remove("is-editing");
+            navBtn.setAttribute("aria-expanded", "false");
+            addSkillsToggle.setAttribute("aria-expanded", "false");
+            addSkillsToggle.textContent = isApplied ? "Edit skills" : "Add Skills →";
+            if (sheetAnchor) closeSheet(true);
+            else if (restoreFocus) addSkillsToggle.focus();
+          },
+        };
+        chipsWrap.querySelector("input")?.focus({ preventScroll: true });
+      });
       addSkillsToggle.addEventListener("click", () => {
-        const nextOpen = insertPanel.hidden;
-        insertPanel.hidden = !nextOpen;
-        addSkillsToggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
-        if (nextOpen) {
-          activateItem(item.id, { scrollPaper: true, scrollRail: false });
-        }
+        if (insertPanel.hidden) activateItem(item.id, { scrollPaper: true });
+        else activeInlineEditor?.close(true);
       });
 
       syncInsertCardBadge();
@@ -2705,7 +2874,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     const dirtyWarn = el(
       "div",
       "ats-inline-dirty-warn",
-      "Apply or discard your current draft first."
+      "Apply or cancel your current draft first."
     );
     dirtyWarn.setAttribute("role", "alert");
     dirtyWarn.hidden = true;
@@ -2729,7 +2898,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       fallbackStudioBtn.addEventListener("click", () => {
         if (!guardBeforeStudioOpen(dirtyWarn)) return;
         if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
-          window.AtsFixStudio.open(checkData);
+          window.AtsFixStudio.open(checkData, { section: "metrics" });
         }
       });
       actions.appendChild(fallbackStudioBtn);
@@ -2748,8 +2917,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     buildShortcutBtn.hidden = true;
     buildShortcutBtn.addEventListener("click", () => {
       if (!guardBeforeStudioOpen(dirtyWarn)) return;
+      activeInlineEditor?.close();
       if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
-        window.AtsFixStudio.open(checkData);
+        window.AtsFixStudio.open(checkData, { section: "layout" });
       }
     });
 
@@ -2851,7 +3021,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       if (activeInlineEditor && activeInlineEditor.itemId === item.id) {
         activeInlineEditor = null;
       }
-      if (restoreFocus && editBtn && typeof editBtn.focus === "function") {
+      navBtn.setAttribute("aria-expanded", "false");
+      if (sheetAnchor) closeSheet(true);
+      else if (restoreFocus && editBtn && typeof editBtn.focus === "function") {
         editBtn.focus();
       }
     };
@@ -2877,7 +3049,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       editorHost.hidden = false;
       article.classList.add("is-editing");
       if (editBtn) editBtn.setAttribute("aria-expanded", "true");
-      activateItem(item.id, { scrollPaper: true, scrollRail: false });
+      navBtn.setAttribute("aria-expanded", "true");
+      showSheet(article, item.id);
 
       const editorPanel = el("div", "ats-inline-editor");
       const initialDraftTargetId = selectedPromptId;
@@ -2928,6 +3101,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         return resolveOriginalText(key);
       };
 
+      const original = el("p", "ats-diff");
+      const proposed = el("p", "ats-diff");
+      editorPanel.append(el("strong", "ats-inline-field-label", "Original"), original,
+        el("strong", "ats-inline-field-label", "Proposed"), proposed);
       const initialDraftValue = loadInitialValueForKey(initialDraftTargetId);
       let currentCandidateBaseValue = initialDraftValue;
       textarea.value = initialDraftValue;
@@ -3064,7 +3241,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
       // Sticky action row: Apply Replacement + Cancel
       const editorActions = el("div", "ats-inline-editor-actions");
-      const applyBtn = el("button", "ats-inline-apply-btn", "Apply Replacement");
+      const applyBtn = el("button", "ats-inline-apply-btn", "Apply");
       applyBtn.type = "button";
       const cancelBtn = el("button", "ats-inline-cancel-btn", "Cancel");
       cancelBtn.type = "button";
@@ -3084,6 +3261,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
       const validateDraft = () => {
         const val = textarea.value;
+        original.textContent = resolveOriginalText(draftTargetId);
+        renderWordDiff(proposed, original.textContent, val);
         const hasPlaceholder = INLINE_PLACEHOLDER_RE.test(val);
         placeholderWarn.hidden = !hasPlaceholder;
         textarea.classList.toggle("is-invalid", hasPlaceholder);
@@ -3205,6 +3384,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         }
 
         const seq = ++xyzRequestSeq;
+        const stillEditing = () => !disposed && editorPanel.isConnected && seq === xyzRequestSeq
+          && textarea.value === localDraft;
         const sourceBullet =
           (draftTargetId ? resolveOriginalText(draftTargetId) : "") || currentCandidateBaseValue || localDraft;
         formatXyzBtn.disabled = true;
@@ -3212,7 +3393,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         setXyzStatusBadge("Formatting with FreeAI...", "pending");
 
         const controller = typeof AbortController === "function" ? new AbortController() : null;
+        if (controller) activeControllers.add(controller);
         const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+        if (timeoutId) activeTimers.add(timeoutId);
 
         try {
           const fetchOpts = {
@@ -3228,9 +3411,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           if (controller) fetchOpts.signal = controller.signal;
 
           const resp = await fetch("/api/v1/studio/xyz", fetchOpts);
-          if (seq !== xyzRequestSeq) return;
+          if (!stillEditing()) return;
           if (resp.ok) {
             const data = await resp.json().catch(() => null);
+            if (!stillEditing()) return;
             const aiBullet = data && typeof data.bullet === "string" ? data.bullet.trim() : "";
             if (aiBullet && !INLINE_PLACEHOLDER_RE.test(aiBullet)) {
               textarea.value = aiBullet;
@@ -3248,17 +3432,21 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             setXyzStatusBadge("Formatted locally", "local");
           }
         } catch (_err) {
-          if (seq !== xyzRequestSeq) return;
+          if (!stillEditing()) return;
           textarea.value = localDraft;
           setXyzStatusBadge("Formatted locally", "local");
         } finally {
-          if (timeoutId) clearTimeout(timeoutId);
-          if (seq === xyzRequestSeq) {
+          if (controller) activeControllers.delete(controller);
+          if (timeoutId) {
+            clearTimeout(timeoutId);
+            activeTimers.delete(timeoutId);
+          }
+          if (!disposed && editorPanel.isConnected && seq === xyzRequestSeq) {
             formatXyzBtn.disabled = false;
             formatXyzBtn.textContent = "Format XYZ Draft";
             clearDirtyWarnings();
             validateDraft();
-            textarea.focus();
+            if (document.activeElement === formatXyzBtn) textarea.focus();
           }
         }
       });
@@ -3294,7 +3482,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
       activeInlineEditor = {
         itemId: item.id,
-        promptId: draftTargetId,
+        get promptId() { return draftTargetId; },
         isDirty: isDraftDirty,
         showDirtyWarning: () => {
           dirtyWarn.hidden = false;
@@ -3302,10 +3490,10 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
             dirtyWarn.scrollIntoView({ behavior: "smooth", block: "nearest" });
           }
         },
-        close: () => closeThisEditor({ restoreFocus: false }),
+        close: (restoreFocus = false) => closeThisEditor({ restoreFocus }),
       };
 
-      if (typeof editorPanel.scrollIntoView === "function") {
+      if (!sheetAnchor && typeof editorPanel.scrollIntoView === "function") {
         editorPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
 
@@ -3317,7 +3505,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     };
 
     if (editBtn) {
-      editBtn.addEventListener("click", openThisEditor);
+      navBtn.setAttribute("aria-expanded", "false");
+      openers.set(item.id, openThisEditor);
+      editBtn.addEventListener("click", () => activateItem(item.id, { scrollPaper: true }));
     }
 
     undoBtn.addEventListener("click", () => {
@@ -3418,9 +3608,6 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     }
 
     let visibleNotes = 0;
-    if (batchXyzBar) {
-      batchXyzBar.hidden = mode === "good";
-    }
     for (const note of noteEls) {
       const sev = note.dataset.severity;
       const hide =
@@ -3465,12 +3652,18 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       if (activeInlineEditor) {
         activeInlineEditor.close();
       }
+      if (origPaperHost.hidden) syncHeaderRefreshState("original");
       applyFilter(btn.dataset.filter);
     });
   }
 
   cleanupActivePreviewStudioListener();
   if (checkData && typeof document !== "undefined") {
+    let settingsChanged = false;
+    hasInlineDraft = () => Boolean(activeInlineEditor?.isDirty() || localMetricFallback.size ||
+      skillDrafts.size || settingsChanged);
+    // getBuildState is a read-only snapshot. Create the session even for skill-only CVs.
+    const sessionId = window.AtsFixStudio?.getSession?.(checkData)?.sessionId ?? readBuild().sessionId;
     let wasConnected = false;
     const onStudioStateChange = (evt) => {
       if (card.isConnected) {
@@ -3479,13 +3672,27 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         cleanupActivePreviewStudioListener();
         return;
       }
-      if (!evt || !evt.detail || evt.detail.checkData !== checkData) return;
+      if (sessionId == null || evt.detail?.sessionId !== sessionId) return;
+      refreshErrorEl.hidden = true;
+      if (evt.detail.type === "cache-invalidated") {
+        // Studio counts cover bullets and skills. Guard independent drawer settings too.
+        if (!["metric-edit", "metric-skip", "metric-undo", "skill-placements"].includes(evt.detail.changeKind)) {
+          settingsChanged = true;
+        }
+        outdated = true;
+        syncHeaderRefreshState("original");
+      } else if (evt.detail.type === "build-complete") {
+        syncHeaderRefreshState("edited");
+        if (!canPreview(readBuild())) showBuildError("Edited pages unavailable. ");
+      }
       for (const syncFn of cardSyncCallbacks) {
         syncFn();
       }
     };
     document.addEventListener("ats-studio-state-change", onStudioStateChange);
     activePreviewStudioCleanup = () => {
+      disposed = true;
+      closeSheet(false);
       document.removeEventListener("ats-studio-state-change", onStudioStateChange);
       for (const ctrl of activeControllers) {
         try {
@@ -3506,7 +3713,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 }
 
 export function renderFullResult(container, data) {
-  cleanupActivePreviewStudioListener();
+  disposePreview();
+  currentCheckData = data;
   clearNode(container);
   const mount = el("div", "container ats-results-mount");
 
@@ -3525,16 +3733,41 @@ export function renderFullResult(container, data) {
   topHead.appendChild(createClearResultsButton(container));
   topCard.appendChild(topHead);
 
+  topCard.classList.add("ats-score-strip");
+  const details = el("details", "ats-score-details");
+  const summary = el("summary", "ats-score-summary");
   const scoreGrid = el("div", "ats-score-grid");
-  scoreGrid.appendChild(createScoreRing(data?.overall_score ?? 0, "Overall ATS Score"));
+  details.append(summary, scoreGrid, createActionPlanCard(data?.action_plan));
+  let scoredRevision;
+  let scoredSource;
+  const syncScore = (state) => {
+    const after = state?.cachedVerification?.after_scores;
+    const valid = value => Number.isFinite(value) && value >= 0 && value <= 100;
+    const rescored = state?.isCurrent && valid(after?.overall_score)
+      && LENS_META.every(meta => valid(after.lenses?.[meta.key]));
+    const revision = rescored ? state.version : null;
+    const source = rescored ? after : data;
+    if (scoredRevision === revision && scoredSource === source) return;
+    scoredRevision = revision;
+    scoredSource = source;
+    const score = Math.round(source?.overall_score ?? 0);
+    const verdict = el("span", "ats-summary-verdict", scoreVerdict(score));
+    verdict.appendChild(el("small", "ats-revision", rescored ? `Edited · rev ${revision}` : "Original"));
+    summary.replaceChildren(el("strong", "ats-summary-score", `${score}/100`), verdict);
+    const lensesList = el("div", "ats-lenses-list");
+    for (const meta of LENS_META) {
+      const val = source?.lenses?.[meta.key] ?? 0;
+      const lens = el("span", "ats-summary-lens", meta.label);
+      lens.appendChild(el("strong", "", `${Math.round(val)}%`));
+      summary.appendChild(lens);
+      lensesList.appendChild(createLensBar(meta.label, meta.weight, val));
+    }
+    summary.appendChild(el("span", "ats-score-expand", "Details"));
+    scoreGrid.replaceChildren(createScoreRing(score, "Overall ATS Score"), lensesList);
+  };
+  syncScore(null);
 
-  const lensesList = el("div", "ats-lenses-list");
-  const lenses = data?.lenses || {};
-  for (const meta of LENS_META) {
-    lensesList.appendChild(createLensBar(meta.label, meta.weight, lenses[meta.key] ?? 0));
-  }
-  scoreGrid.appendChild(lensesList);
-  topCard.appendChild(scoreGrid);
+  topCard.appendChild(details);
   mount.appendChild(topCard);
 
   const bannersWrap = renderLegitimacyBanners(data?.legitimacy);
@@ -3584,9 +3817,9 @@ export function renderFullResult(container, data) {
   if (!anyTierChip) {
     tiersCard.appendChild(el("p", "ats-empty-note", "No structured requirement tokens detected in this job description."));
   }
-  mount.appendChild(tiersCard);
+  details.appendChild(tiersCard);
 
-  const previewCard = createCvPreviewCard(data?.cv_preview, "full", data);
+  const previewCard = createCvPreviewCard(data?.cv_preview, "full", data, syncScore);
   if (previewCard) {
     mount.appendChild(previewCard);
   } else if (data?.cv_ast) {
@@ -3614,11 +3847,12 @@ export function renderFullResult(container, data) {
   diagCard.appendChild(createDiagnosticsGrid(data?.diagnostics));
   mount.appendChild(diagCard);
 
-  mount.appendChild(createActionPlanCard(data?.action_plan));
+
   container.appendChild(mount);
 }
 
 export function renderJdResult(container, data) {
+  disposePreview();
   clearNode(container);
   const mount = el("div", "container ats-results-mount");
 
@@ -3712,7 +3946,8 @@ export function renderJdResult(container, data) {
 }
 
 export function renderCvResult(container, data) {
-  cleanupActivePreviewStudioListener();
+  disposePreview();
+  currentCheckData = data;
   clearNode(container);
   const mount = el("div", "container ats-results-mount");
 
@@ -3768,8 +4003,14 @@ export function renderCvResult(container, data) {
     chipList.appendChild(createStatusChip("missing", s, "Missing from CV"));
   }
   sectionsCard.appendChild(chipList);
-  mount.appendChild(sectionsCard);
 
+
+  const readiness = el("details", "ats-score-details");
+  const brief = el("summary", "ats-score-summary ats-readiness-summary");
+  brief.append(el("strong", "ats-summary-score", `${Math.round(data?.readiness_score ?? 0)}/100`),
+    el("span", "", "CV readiness"), el("span", "ats-revision", "Original"), el("span", "ats-score-expand", "Details"));
+  readiness.append(brief, scoreGrid, sectionsCard, createActionPlanCard(data?.action_plan));
+  topCard.appendChild(readiness);
   const previewCard = createCvPreviewCard(data?.cv_preview, "cv", data);
   if (previewCard) {
     mount.appendChild(previewCard);
@@ -3798,7 +4039,7 @@ export function renderCvResult(container, data) {
   diagCard.appendChild(createDiagnosticsGrid(data?.diagnostics));
   mount.appendChild(diagCard);
 
-  mount.appendChild(createActionPlanCard(data?.action_plan));
+
   container.appendChild(mount);
 }
 
