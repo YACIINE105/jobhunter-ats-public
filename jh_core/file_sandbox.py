@@ -1033,10 +1033,9 @@ def _extract_pdf_pages_layout(
     return pages_layout, layout_links
 
 
-def _child_parse_worker(tmp_path: str, file_type: str, conn: Any) -> None:
-    """Isolated child entrypoint executed via multiprocessing 'spawn'."""
+def _parse_cv_file_payload(tmp_path: str, file_type: str) -> dict[str, Any]:
+    """Parse a validated temp CV file and enforce page/scanned-PDF gates."""
     try:
-        _apply_child_limits()
         from cv_tailor.parse_cv import (
             CVParseError,
             DocumentLimitError,
@@ -1047,24 +1046,22 @@ def _child_parse_worker(tmp_path: str, file_type: str, conn: Any) -> None:
         cv = parse_cv(tmp_path)
 
         if file_type == "pdf" and cv.pages > MAX_PDF_PAGES:
-            conn.send({
+            return {
                 "ok": False,
                 "code": ERR_PDF_TOO_MANY_PAGES,
                 "message": f"PDF has {cv.pages} pages, exceeding the {MAX_PDF_PAGES}-page limit.",
                 "http_status": 422,
-            })
-            return
+            }
 
         if file_type == "pdf" and cv.images > 0:
             alnum = sum(1 for ch in cv.text if ch.isalnum())
             if (alnum / max(cv.pages, 1)) < 150 or alnum < 250:
-                conn.send({
+                return {
                     "ok": False,
                     "code": ERR_SCANNED_PDF_NO_OCR,
                     "message": "PDF appears to be a scanned image without sufficient OCR text.",
                     "http_status": 422,
-                })
-                return
+                }
 
         upstream_links = [
             {
@@ -1111,16 +1108,25 @@ def _child_parse_worker(tmp_path: str, file_type: str, conn: Any) -> None:
             "file_type": file_type,
             "pages_layout": pages_layout,
         }
-        conn.send({"ok": True, "result": result})
+        return {"ok": True, "result": result}
     except EmptyDocumentError as err:
         code = ERR_SCANNED_PDF_NO_OCR if file_type == "pdf" else ERR_PARSE_FAILED
-        conn.send({"ok": False, "code": code, "message": str(err), "http_status": 422})
+        return {"ok": False, "code": code, "message": str(err), "http_status": 422}
     except DocumentLimitError as err:
         msg = str(err)
         code = ERR_PDF_TOO_MANY_PAGES if (file_type == "pdf" and "page" in msg.lower()) else ERR_PARSE_FAILED
-        conn.send({"ok": False, "code": code, "message": msg, "http_status": 422})
+        return {"ok": False, "code": code, "message": msg, "http_status": 422}
     except CVParseError as err:
-        conn.send({"ok": False, "code": ERR_PARSE_FAILED, "message": str(err), "http_status": 422})
+        return {"ok": False, "code": ERR_PARSE_FAILED, "message": str(err), "http_status": 422}
+    except Exception as err:
+        return {"ok": False, "code": ERR_PARSE_FAILED, "message": f"Parsing failed: {err}", "http_status": 422}
+
+
+def _child_parse_worker(tmp_path: str, file_type: str, conn: Any) -> None:
+    """Isolated child entrypoint executed via multiprocessing 'spawn'."""
+    try:
+        _apply_child_limits()
+        conn.send(_parse_cv_file_payload(tmp_path, file_type))
     except Exception as err:
         conn.send({"ok": False, "code": ERR_PARSE_FAILED, "message": f"Parsing failed: {err}", "http_status": 422})
     finally:
@@ -1151,39 +1157,42 @@ def parse_cv_sandboxed(data: bytes, filename: str = "") -> dict[str, Any]:
             tmp_path = tmp.name
         os.chmod(tmp_path, 0o600)
 
-        ctx = multiprocessing.get_context("spawn")
-        parent_conn, child_conn = ctx.Pipe(duplex=False)
-        proc = ctx.Process(
-            target=_child_parse_worker,
-            args=(tmp_path, file_type, child_conn),
-            daemon=True,
-        )
-        proc.start()
-        child_conn.close()
+        if os.environ.get("VERCEL") == "1":
+            payload = _parse_cv_file_payload(tmp_path, file_type)
+        else:
+            ctx = multiprocessing.get_context("spawn")
+            parent_conn, child_conn = ctx.Pipe(duplex=False)
+            proc = ctx.Process(
+                target=_child_parse_worker,
+                args=(tmp_path, file_type, child_conn),
+                daemon=True,
+            )
+            proc.start()
+            child_conn.close()
 
-        try:
-            if not parent_conn.poll(SUBPROCESS_WALL_TIMEOUT_SECONDS):
-                proc.kill()
+            try:
+                if not parent_conn.poll(SUBPROCESS_WALL_TIMEOUT_SECONDS):
+                    proc.kill()
+                    proc.join(timeout=2.0)
+                    raise SandboxRejectionError(
+                        ERR_PARSE_TIMEOUT,
+                        f"CV parsing exceeded {SUBPROCESS_WALL_TIMEOUT_SECONDS:.0f}s timeout.",
+                        http_status=408,
+                    )
+
+                payload = parent_conn.recv()
+            except EOFError as err:
                 proc.join(timeout=2.0)
                 raise SandboxRejectionError(
-                    ERR_PARSE_TIMEOUT,
-                    f"CV parsing exceeded {SUBPROCESS_WALL_TIMEOUT_SECONDS:.0f}s timeout.",
-                    http_status=408,
-                )
-
-            payload = parent_conn.recv()
-        except EOFError as err:
-            proc.join(timeout=2.0)
-            raise SandboxRejectionError(
-                ERR_PARSE_FAILED,
-                "Parser subprocess terminated unexpectedly without output.",
-                http_status=422,
-            ) from err
-        finally:
-            parent_conn.close()
-            if proc.is_alive():
-                proc.kill()
-            proc.join(timeout=2.0)
+                    ERR_PARSE_FAILED,
+                    "Parser subprocess terminated unexpectedly without output.",
+                    http_status=422,
+                ) from err
+            finally:
+                parent_conn.close()
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(timeout=2.0)
 
         if not payload.get("ok"):
             raise SandboxRejectionError(
