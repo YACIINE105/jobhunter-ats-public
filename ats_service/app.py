@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import time
@@ -17,9 +18,9 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from cv_tailor import ats_score
 from cv_tailor.ats.profiles import load_profiles
@@ -29,7 +30,9 @@ from cv_tailor.models import CVData, JDData, Report
 from cv_tailor.parse_cv import ParsedCV, ParsedLink, count_glyph_corruption
 from cv_tailor.textnorm import find_term, load_synonyms, normalize
 from cv_tailor.xyz import fallback_extract_cv
+from ats_service.cv_ast import MAX_PAYLOAD_BYTES, BuildPdfRequest, extract_cv_ast
 from ats_service.cv_preview import build_cv_preview
+from ats_service.pdf_builder import PdfBuildError, build_and_verify_pdf_sandboxed
 from jh_core.file_sandbox import MAX_UPLOAD_BYTES, SandboxRejectionError, parse_cv_sandboxed
 from jh_core.jobreality import detect_legitimacy_red_flags
 from jh_core.posting_guard import sanitize_posting_text
@@ -156,7 +159,18 @@ _RATE_LIMITER = SlidingWindowRateLimiter(
     per_hour=_env_int("ATS_RATE_LIMIT_PER_HOUR", 60),
     max_ips=MAX_RATE_LIMIT_IPS,
 )
-_PARSE_SEMAPHORE = asyncio.Semaphore(2)
+_PDF_EXPORT_RATE_LIMITER = SlidingWindowRateLimiter(
+    per_minute=_env_int("ATS_PDF_RATE_LIMIT_PER_MIN", 5),
+    per_hour=_env_int("ATS_PDF_RATE_LIMIT_PER_HOUR", 25),
+    max_ips=MAX_RATE_LIMIT_IPS,
+)
+_WORKER_SEM = asyncio.Semaphore(2)
+_PARSE_SEMAPHORE = _WORKER_SEM
+_WORKER_ACQUIRE_TIMEOUT_SECONDS = 2.0
+
+
+class _WorkerBusyError(Exception):
+    """Raised when the shared sandbox worker semaphore times out."""
 
 # ---------------------------------------------------------------------------
 # FastAPI app & middleware
@@ -179,12 +193,9 @@ if ATS_STATIC_DIR.is_dir():
 def _client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for", "").strip()
     if xff:
-        first = xff.split(",")[0].strip()
-        if first:
-            return first
-    real_ip = request.headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        if hops:
+            return hops[-1]
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -226,6 +237,49 @@ async def sandbox_rejection_handler(_request: Request, exc: SandboxRejectionErro
         content={"error": True, "code": exc.code, "message": exc.message},
     )
 
+
+_PDF_BUILD_ERROR_MESSAGES: dict[str, str] = {
+    "ERR_BUILD_TIMEOUT": "ATS PDF generation timed out. Please try again.",
+    "ERR_BUILD_MEMORY": "ATS PDF generation exceeded memory limits.",
+    "ERR_INVALID_INPUT": "Invalid input provided for ATS PDF generation.",
+    "ERR_VALIDATION": "Invalid input provided for ATS PDF generation.",
+    "ERR_BUILD_FAILED": "Unable to build and verify ATS PDF.",
+}
+
+
+@app.exception_handler(PdfBuildError)
+async def pdf_build_error_handler(_request: Request, exc: PdfBuildError) -> JSONResponse:
+    message = _PDF_BUILD_ERROR_MESSAGES.get(
+        exc.code,
+        "Unable to build and verify ATS PDF.",
+    )
+    return JSONResponse(
+        status_code=exc.http_status,
+        content={"error": True, "code": exc.code, "message": message},
+    )
+
+
+@app.exception_handler(_WorkerBusyError)
+async def worker_busy_handler(_request: Request, _exc: _WorkerBusyError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": True,
+            "code": "ERR_WORKER_BUSY",
+            "message": "Worker capacity reached. Please retry shortly.",
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content={"error": "ERR_INTERNAL", "message": "Internal server error."},
+        headers={"Cache-Control": "no-store"},
+    )
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -262,10 +316,18 @@ async def _load_cv_input(
     """Parse either an uploaded CV file (sandboxed) or pasted text."""
     if cv_file is not None and (cv_file.filename or "").strip():
         raw_bytes = await cv_file.read(MAX_UPLOAD_BYTES + 1)
-        async with _PARSE_SEMAPHORE:
+        try:
+            await asyncio.wait_for(
+                _WORKER_SEM.acquire(), timeout=_WORKER_ACQUIRE_TIMEOUT_SECONDS
+            )
+        except TimeoutError as exc:
+            raise _WorkerBusyError() from exc
+        try:
             sandbox_res = await asyncio.to_thread(
                 parse_cv_sandboxed, raw_bytes, cv_file.filename or ""
             )
+        finally:
+            _WORKER_SEM.release()
         parsed = _build_parsed_cv_from_sandbox(sandbox_res, cv_file.filename or "upload")
         cv_guard = sanitize_posting_text(parsed.text)
         parsed.text = cv_guard.text
@@ -444,6 +506,15 @@ async def check_full(
         formatting_issues=list(report.formatting_issues),
         pages_layout=pages_layout,
     )
+    cv_ast_payload: dict[str, Any] | None = None
+    try:
+        cv_ast_payload = extract_cv_ast(
+            clean_cv_text,
+            layout={"pages": pages_layout} if pages_layout else None,
+            jd_missing_skills=missing_skills,
+        )
+    except Exception:
+        cv_ast_payload = None
 
     return {
         "overall_score": report.score,
@@ -471,6 +542,7 @@ async def check_full(
         },
         "action_plan": list(report.top_fixes),
         "cv_preview": cv_preview,
+        "cv_ast": cv_ast_payload,
         "ats_profile": report.ats_id,
         "mode": "full",
     }
@@ -613,6 +685,15 @@ async def check_cv(
         sections_missing=sections_missing,
         pages_layout=pages_layout,
     )
+    cv_ast_payload: dict[str, Any] | None = None
+    try:
+        cv_ast_payload = extract_cv_ast(
+            clean_cv_text,
+            layout={"pages": pages_layout} if pages_layout else None,
+            jd_missing_skills=None,
+        )
+    except Exception:
+        cv_ast_payload = None
 
     return {
         "parsable": True,
@@ -639,8 +720,171 @@ async def check_cv(
         },
         "action_plan": action_plan,
         "cv_preview": cv_preview,
+        "cv_ast": cv_ast_payload,
         "mode": "cv",
     }
+
+
+def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, str]]:
+    """Return field locations and messages only; never echo raw CV values or PII."""
+    sanitized: list[dict[str, str]] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        sanitized.append(
+            {
+                "loc": loc,
+                "msg": str(err.get("msg", "Invalid value.")),
+                "type": str(err.get("type", "value_error")),
+            }
+        )
+    return sanitized
+
+
+@app.post("/api/v1/pdf/build")
+async def build_pdf(request: Request) -> Response:
+    # 1. Stream raw request body with strict 256 KB cap
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > MAX_PAYLOAD_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "detail": "Payload too large (max 256 KB).",
+                    "error": True,
+                    "code": "ERR_PAYLOAD_TOO_LARGE",
+                    "message": "Payload too large (max 256 KB).",
+                },
+            )
+        chunks.append(chunk)
+    raw_body = b"".join(chunks)
+
+    # 2. Enforce stricter per-IP export rate limit (5/min, 25/hr)
+    allowed, retry_after = _PDF_EXPORT_RATE_LIMITER.check(_client_ip(request))
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": True,
+                "code": "ERR_RATE_LIMITED",
+                "message": "PDF export rate limit exceeded. Please try again shortly.",
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 3. Parse JSON and validate against BuildPdfRequest (never echo raw input/PII)
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_VALIDATION",
+                "message": "Invalid JSON payload.",
+                "errors": [{"loc": "body", "msg": "Malformed JSON payload.", "type": "json_invalid"}],
+            },
+        )
+
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_VALIDATION",
+                "message": "Invalid request payload.",
+                "errors": [{"loc": "body", "msg": "Expected a JSON object.", "type": "dict_type"}],
+            },
+        )
+
+    req_data = dict(payload)
+    jd_text_raw = req_data.pop("jd_text", None)
+    ats_profile_raw = req_data.pop("ats_profile", "generic")
+    source_text_raw = req_data.pop("source_text", None)
+    before_scores_raw = req_data.pop("before_scores", None)
+
+    extra_errors: list[dict[str, str]] = []
+    if jd_text_raw is not None and not isinstance(jd_text_raw, str):
+        extra_errors.append({"loc": "jd_text", "msg": "Must be a string.", "type": "string_type"})
+    if ats_profile_raw is not None and not isinstance(ats_profile_raw, str):
+        extra_errors.append({"loc": "ats_profile", "msg": "Must be a string.", "type": "string_type"})
+    if source_text_raw is not None and not isinstance(source_text_raw, str):
+        extra_errors.append({"loc": "source_text", "msg": "Must be a string.", "type": "string_type"})
+    if before_scores_raw is not None and not isinstance(before_scores_raw, dict):
+        extra_errors.append({"loc": "before_scores", "msg": "Must be an object.", "type": "dict_type"})
+    if extra_errors:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_VALIDATION",
+                "message": "Validation failed.",
+                "errors": extra_errors,
+            },
+        )
+
+    try:
+        validated = BuildPdfRequest.model_validate(req_data)
+    except ValidationError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_VALIDATION",
+                "message": "Validation failed.",
+                "errors": _sanitize_validation_errors(exc),
+            },
+        )
+
+    # 4. Acquire shared worker semaphore and run sandboxed build + verify + rescore
+    try:
+        await asyncio.wait_for(
+            _WORKER_SEM.acquire(), timeout=_WORKER_ACQUIRE_TIMEOUT_SECONDS
+        )
+    except TimeoutError as exc:
+        raise _WorkerBusyError() from exc
+    try:
+        result = await asyncio.to_thread(
+            build_and_verify_pdf_sandboxed,
+            validated.ast.model_dump(mode="python"),
+            validated.style.model_dump(mode="python"),
+            jd_text_raw,
+            (ats_profile_raw or "generic").strip() or "generic",
+            source_text_raw,
+            before_scores_raw,
+        )
+    finally:
+        _WORKER_SEM.release()
+
+    verification_meta = {
+        "page_count": result.get("page_count"),
+        "token_retention_pct": result.get("token_retention_pct"),
+        "cid_clean": result.get("cid_clean"),
+        "extracted_chars": result.get("extracted_chars"),
+        "before_scores": result.get("before_scores"),
+        "after_scores": result.get("after_scores"),
+        "delta_overall": result.get("delta_overall"),
+        "delta_lenses": result.get("delta_lenses"),
+        "warnings": result.get("warnings", []),
+    }
+    verification_header = json.dumps(
+        verification_meta, ensure_ascii=True, separators=(",", ":")
+    )
+
+    return Response(
+        content=result["pdf_bytes"],
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="ats-optimized-cv.pdf"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-ATS-Verification": verification_header,
+            "Access-Control-Expose-Headers": "X-ATS-Verification, Content-Disposition",
+        },
+    )
 
 
 class WaitlistRequest(BaseModel):

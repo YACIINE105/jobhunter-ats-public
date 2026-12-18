@@ -718,7 +718,20 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
   };
 }
 
-function createCvPreviewCard(preview, modeLabel = "full") {
+function createStudioOpenButton(checkData) {
+  if (!checkData || !checkData.cv_ast) return null;
+  const btn = el("button", "pill-btn pill-btn--dark ats-open-studio-btn", "Fix & Download ATS PDF");
+  btn.type = "button";
+  btn.id = "ats-open-studio-btn";
+  btn.addEventListener("click", () => {
+    if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
+      window.AtsFixStudio.open(checkData);
+    }
+  });
+  return btn;
+}
+
+function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   const hasPdfPages = Array.isArray(preview?.pages_layout) && preview.pages_layout.length > 0;
   const hasLines = Array.isArray(preview?.lines) && preview.lines.length > 0;
   if (!preview || (!hasPdfPages && !hasLines)) {
@@ -1045,6 +1058,10 @@ function createCvPreviewCard(preview, modeLabel = "full") {
     )
   );
   head.appendChild(titleWrap);
+  const studioBtn = createStudioOpenButton(checkData);
+  if (studioBtn) {
+    head.appendChild(studioBtn);
+  }
   card.appendChild(head);
 
   const toolbar = el("div", "ats-cvp-toolbar");
@@ -1527,8 +1544,23 @@ export function renderFullResult(container, data) {
   }
   mount.appendChild(tiersCard);
 
-  const previewCard = createCvPreviewCard(data?.cv_preview, "full");
-  if (previewCard) mount.appendChild(previewCard);
+  const previewCard = createCvPreviewCard(data?.cv_preview, "full", data);
+  if (previewCard) {
+    mount.appendChild(previewCard);
+  } else if (data?.cv_ast) {
+    const fallbackCard = el("section", "ats-card ats-studio-cta-card");
+    const fbHead = el("div", "ats-card-header");
+    const fbTitle = el("div");
+    fbTitle.appendChild(el("h3", "ats-card-title", "Clean-Room ATS PDF Builder"));
+    fbTitle.appendChild(
+      el("p", "ats-card-sub", "Rebuild your CV into an unbroken, single-column ATS-safe PDF.")
+    );
+    fbHead.appendChild(fbTitle);
+    const fbBtn = createStudioOpenButton(data);
+    if (fbBtn) fbHead.appendChild(fbBtn);
+    fallbackCard.appendChild(fbHead);
+    mount.appendChild(fallbackCard);
+  }
 
   const diagCard = el("section", "ats-card");
   const diagHead = el("div", "ats-card-header");
@@ -1691,8 +1723,23 @@ export function renderCvResult(container, data) {
   sectionsCard.appendChild(chipList);
   mount.appendChild(sectionsCard);
 
-  const previewCard = createCvPreviewCard(data?.cv_preview, "cv");
-  if (previewCard) mount.appendChild(previewCard);
+  const previewCard = createCvPreviewCard(data?.cv_preview, "cv", data);
+  if (previewCard) {
+    mount.appendChild(previewCard);
+  } else if (data?.cv_ast) {
+    const fallbackCard = el("section", "ats-card ats-studio-cta-card");
+    const fbHead = el("div", "ats-card-header");
+    const fbTitle = el("div");
+    fbTitle.appendChild(el("h3", "ats-card-title", "Clean-Room ATS PDF Builder"));
+    fbTitle.appendChild(
+      el("p", "ats-card-sub", "Rebuild your CV into an unbroken, single-column ATS-safe PDF.")
+    );
+    fbHead.appendChild(fbTitle);
+    const fbBtn = createStudioOpenButton(data);
+    if (fbBtn) fbHead.appendChild(fbBtn);
+    fallbackCard.appendChild(fbHead);
+    mount.appendChild(fallbackCard);
+  }
 
   const diagCard = el("section", "ats-card");
   const diagHead = el("div", "ats-card-header");
