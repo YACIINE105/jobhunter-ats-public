@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fpdf import FPDF
+from fpdf.output import OutputProducer
 
 from ats_service.cv_ast import (  # noqa: E402
     CVDocumentAST,
@@ -263,6 +264,14 @@ def _is_safe_clickable_url(url: str) -> bool:
 # ---------------------------------------------------------------------------
 # PDF Layout & Pagination Helpers
 # ---------------------------------------------------------------------------
+
+
+class _ATSOutputProducer(OutputProducer):
+    """OutputProducer that omits /OpenAction so generated PDFs pass strict active-content checks."""
+
+    def _finalize_catalog(self, catalog_obj: Any, *args: Any, **kwargs: Any) -> None:
+        super()._finalize_catalog(catalog_obj, *args, **kwargs)
+        catalog_obj.open_action = None
 
 
 class _ATSPDF(FPDF):
@@ -839,7 +848,7 @@ def render_ats_pdf_bytes(
         first_section = False
 
     buf = io.BytesIO()
-    pdf.output(buf)
+    pdf.output(buf, output_producer_class=_ATSOutputProducer)
     return buf.getvalue(), int(pdf.page_no())
 
 
