@@ -483,7 +483,16 @@ function fitOverlappingSvgWords(svg) {
   }
 }
 
-function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {}) {
+function renderPdfPagesView(
+  preview,
+  {
+    railNoteMap,
+    onActivate,
+    pinNumById,
+    pageLabelPrefix = "Original CV",
+    layoutBadge = "Exact layout",
+  } = {}
+) {
   const pages = Array.isArray(preview?.pages_layout) ? preview.pages_layout : [];
   const rawHints = Array.isArray(preview?.insertion_hints) ? preview.insertion_hints : [];
   const total = pages.length;
@@ -525,8 +534,8 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
 
     const pageCard = el("div", "ats-cvp-page-card");
     const pageBar = el("div", "ats-cvp-page-bar");
-    pageBar.appendChild(el("span", "", `Original CV · Page ${pageNo} of ${total}`));
-    pageBar.appendChild(el("span", "", "Exact layout"));
+    pageBar.appendChild(el("span", "", `${pageLabelPrefix} · Page ${pageNo} of ${total}`));
+    pageBar.appendChild(el("span", "", layoutBadge));
     pageCard.appendChild(pageBar);
 
     const svg = svgEl("svg", {
@@ -1252,9 +1261,43 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
     return true;
   };
 
+  const headerActions = el("div", "ats-cvp-header-actions");
+  let applyRefreshBtn = null;
+  let headerDownloadBtn = null;
+  let isRefreshingCv = false;
+
+  if (checkData && checkData.cv_ast) {
+    applyRefreshBtn = el(
+      "button",
+      "pill-btn ats-apply-all-refresh-btn",
+      "Apply All Edits & Refresh CV"
+    );
+    applyRefreshBtn.type = "button";
+    applyRefreshBtn.id = "ats-apply-all-refresh-btn";
+    headerActions.appendChild(applyRefreshBtn);
+
+    headerDownloadBtn = el(
+      "button",
+      "pill-btn ats-header-download-btn",
+      "Download Edited PDF"
+    );
+    headerDownloadBtn.type = "button";
+    headerDownloadBtn.id = "ats-header-download-btn";
+    headerDownloadBtn.hidden = true;
+    headerDownloadBtn.addEventListener("click", () => {
+      if (window.AtsFixStudio && typeof window.AtsFixStudio.downloadCachedPdf === "function") {
+        window.AtsFixStudio.downloadCachedPdf(checkData);
+      }
+    });
+    headerActions.appendChild(headerDownloadBtn);
+  }
+
   const studioBtn = createStudioOpenButton(checkData, () => guardBeforeStudioOpen());
   if (studioBtn) {
-    head.appendChild(studioBtn);
+    headerActions.appendChild(studioBtn);
+  }
+  if (headerActions.childNodes.length > 0) {
+    head.appendChild(headerActions);
   }
   card.appendChild(head);
 
@@ -1303,6 +1346,200 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   const split = el("div", "ats-cvp-split");
   const paperCol = el("div", "ats-cvp-paper-col");
   const rail = el("div", "ats-cvp-rail");
+
+  const refreshErrorEl = el("div", "ats-cvp-refresh-error");
+  refreshErrorEl.setAttribute("role", "alert");
+  refreshErrorEl.hidden = true;
+  paperCol.appendChild(refreshErrorEl);
+
+  const deltaBanner = el("div", "ats-cvp-delta-banner");
+  deltaBanner.setAttribute("aria-live", "polite");
+  deltaBanner.hidden = true;
+  paperCol.appendChild(deltaBanner);
+
+  const modeToggle = el("div", "ats-cvp-mode-toggle");
+  modeToggle.setAttribute("role", "group");
+  modeToggle.setAttribute("aria-label", "CV preview version");
+  modeToggle.hidden = true;
+
+  const origModeBtn = el("button", "ats-cvp-mode-btn is-active", "Original CV");
+  origModeBtn.type = "button";
+  origModeBtn.setAttribute("aria-pressed", "true");
+
+  const editedModeBtn = el("button", "ats-cvp-mode-btn", "Edited CV (Refreshed)");
+  editedModeBtn.type = "button";
+  editedModeBtn.setAttribute("aria-pressed", "false");
+
+  modeToggle.appendChild(origModeBtn);
+  modeToggle.appendChild(editedModeBtn);
+  paperCol.appendChild(modeToggle);
+
+  const origPaperHost = el("div", "ats-cvp-paper-host");
+  const editedPaperHost = el("div", "ats-cvp-paper-host");
+  editedPaperHost.hidden = true;
+  paperCol.appendChild(origPaperHost);
+  paperCol.appendChild(editedPaperHost);
+
+  const setPaperMode = (mode) => {
+    const showEdited = mode === "edited";
+    origPaperHost.hidden = showEdited;
+    editedPaperHost.hidden = !showEdited;
+    origModeBtn.classList.toggle("is-active", !showEdited);
+    origModeBtn.setAttribute("aria-pressed", showEdited ? "false" : "true");
+    editedModeBtn.classList.toggle("is-active", showEdited);
+    editedModeBtn.setAttribute("aria-pressed", showEdited ? "true" : "false");
+  };
+
+  origModeBtn.addEventListener("click", () => setPaperMode("original"));
+  editedModeBtn.addEventListener("click", () => setPaperMode("edited"));
+
+  const renderDeltaBanner = (verification) => {
+    while (deltaBanner.firstChild) { deltaBanner.removeChild(deltaBanner.firstChild); }
+    if (!verification || typeof verification !== "object") {
+      deltaBanner.hidden = true;
+      return;
+    }
+    const pickScore = (obj) => {
+      if (!obj || typeof obj !== "object") return null;
+      for (const v of [obj.overall_score, obj.score, obj.overall]) {
+        if (typeof v === "number" && !Number.isNaN(v)) return v;
+      }
+      return null;
+    };
+    const beforeScore =
+      pickScore(verification.before_scores) ??
+      (typeof checkData?.overall_score === "number" ? checkData.overall_score : null) ??
+      (typeof checkData?.score === "number" ? checkData.score : null);
+    const afterScore = pickScore(verification.after_scores);
+    const deltaOverall =
+      typeof verification.delta_overall === "number"
+        ? verification.delta_overall
+        : beforeScore !== null && afterScore !== null
+          ? Number((afterScore - beforeScore).toFixed(1))
+          : null;
+
+    const scoreBlock = el("div", "ats-cvp-delta-score");
+    scoreBlock.appendChild(el("span", "ats-cvp-delta-label", "5-Lens Score"));
+    if (afterScore !== null) {
+      const scoreText =
+        beforeScore !== null
+          ? `${Math.round(beforeScore)} → ${Math.round(afterScore)}`
+          : `${Math.round(afterScore)}`;
+      scoreBlock.appendChild(el("strong", "ats-cvp-delta-val", scoreText));
+      if (deltaOverall !== null) {
+        const sign = deltaOverall > 0 ? "+" : "";
+        const pillCls =
+          deltaOverall > 0
+            ? "ats-cvp-delta-pill ats-cvp-delta-pill--up"
+            : deltaOverall < 0
+              ? "ats-cvp-delta-pill ats-cvp-delta-pill--down"
+              : "ats-cvp-delta-pill ats-cvp-delta-pill--flat";
+        scoreBlock.appendChild(el("span", pillCls, `${sign}${deltaOverall.toFixed(1)}`));
+      }
+    } else {
+      scoreBlock.appendChild(el("strong", "ats-cvp-delta-val", "Refreshed Clean-Room PDF"));
+    }
+    deltaBanner.appendChild(scoreBlock);
+
+    const badges = el("div", "ats-cvp-delta-badges");
+    const cidClean = verification.cid_clean !== false;
+    badges.appendChild(
+      el(
+        "span",
+        `ats-cvp-delta-badge ${cidClean ? "ats-cvp-delta-badge--pass" : "ats-cvp-delta-badge--warn"}`,
+        cidClean ? "CID-Clean" : "CID Warning"
+      )
+    );
+    if (typeof verification.page_count === "number") {
+      badges.appendChild(
+        el(
+          "span",
+          "ats-cvp-delta-badge ats-cvp-delta-badge--neutral",
+          pluralize(verification.page_count, "page")
+        )
+      );
+    }
+    if (typeof verification.token_retention_pct === "number") {
+      badges.appendChild(
+        el(
+          "span",
+          "ats-cvp-delta-badge ats-cvp-delta-badge--neutral",
+          `${verification.token_retention_pct.toFixed(1)}% token retention`
+        )
+      );
+    }
+    deltaBanner.appendChild(badges);
+    deltaBanner.hidden = false;
+  };
+
+  const syncHeaderRefreshState = () => {
+    if (!applyRefreshBtn) return;
+    const studio = window.AtsFixStudio;
+    const counts =
+      studio && typeof studio.getAppliedSummaryCounts === "function"
+        ? studio.getAppliedSummaryCounts(checkData)
+        : { bullets: 0, skills: 0, total: 0 };
+    if (!isRefreshingCv) {
+      applyRefreshBtn.textContent =
+        counts.total > 0
+          ? `Apply All Edits & Refresh CV (${counts.total})`
+          : "Apply All Edits & Refresh CV";
+    }
+    if (headerDownloadBtn) {
+      const session =
+        studio && typeof studio.getSession === "function" ? studio.getSession(checkData) : null;
+      const hasBlob = Boolean(session && session.cachedBlob);
+      headerDownloadBtn.hidden = !hasBlob;
+      headerDownloadBtn.disabled = !hasBlob;
+    }
+  };
+
+  if (applyRefreshBtn) {
+    applyRefreshBtn.addEventListener("click", async () => {
+      if (isRefreshingCv) return;
+      if (!guardBeforeStudioOpen()) return;
+      const studio = window.AtsFixStudio;
+      if (!studio || typeof studio.buildAndRefreshPreview !== "function") return;
+
+      isRefreshingCv = true;
+      applyRefreshBtn.disabled = true;
+      applyRefreshBtn.textContent = "Refreshing CV...";
+      refreshErrorEl.hidden = true;
+      refreshErrorEl.textContent = "";
+
+      try {
+        const result = await studio.buildAndRefreshPreview(checkData);
+        renderDeltaBanner(result.verification);
+
+        while (editedPaperHost.firstChild) {
+          editedPaperHost.removeChild(editedPaperHost.firstChild);
+        }
+        const editedPages = Array.isArray(result.pages_layout) ? result.pages_layout : [];
+        if (editedPages.length > 0) {
+          const editedPdfView = renderPdfPagesView(
+            { pages_layout: editedPages, insertion_hints: [] },
+            { pageLabelPrefix: "Edited CV", layoutBadge: "Clean-Room ATS PDF" }
+          );
+          editedPaperHost.appendChild(editedPdfView.root);
+          modeToggle.hidden = false;
+          setPaperMode("edited");
+        }
+        if (headerDownloadBtn) {
+          headerDownloadBtn.hidden = false;
+          headerDownloadBtn.disabled = false;
+        }
+      } catch (err) {
+        refreshErrorEl.textContent =
+          err && err.message ? err.message : "Could not build refreshed CV PDF. Please try again.";
+        refreshErrorEl.hidden = false;
+      } finally {
+        isRefreshingCv = false;
+        applyRefreshBtn.disabled = false;
+        syncHeaderRefreshState();
+      }
+    });
+  }
+
   split.appendChild(paperCol);
   split.appendChild(rail);
   card.appendChild(split);
@@ -1319,6 +1556,9 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
   let pdfView = null;
   let activeElements = [];
   const activateItem = (itemIds, { scrollPaper = false, scrollRail = false } = {}) => {
+    if (scrollPaper && origPaperHost.hidden) {
+      setPaperMode("original");
+    }
     const ids = Array.isArray(itemIds) ? itemIds : [itemIds];
     for (const node of activeElements) {
       node.classList.remove("is-active");
@@ -1411,12 +1651,12 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       onActivate: activateItem,
       pinNumById,
     });
-    paperCol.appendChild(pdfView.root);
+    origPaperHost.appendChild(pdfView.root);
   } else {
     const paperWrap = el("div", "ats-cvp-paper-wrap");
     const paper = el("div", "ats-cvp-paper");
     paperWrap.appendChild(paper);
-    paperCol.appendChild(paperWrap);
+    origPaperHost.appendChild(paperWrap);
 
     for (const line of normalizedLines) {
     const hasEdit = line.highlights.some((hl) => hl.severity === "edit" || hl.severity === "warn");
@@ -1518,7 +1758,8 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
 
   const metricPromptMap = buildMetricPromptMap(checkData);
   const localMetricFallback = new Map();
-  const cardSyncCallbacks = [];
+  const cardSyncCallbacks = [syncHeaderRefreshState];
+  syncHeaderRefreshState();
   const cardXyzSyncCallbacks = [];
   const extractedXyzByPromptId = new Map();
   const xyzDraftByPromptId = new Map();

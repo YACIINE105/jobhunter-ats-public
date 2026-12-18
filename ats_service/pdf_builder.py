@@ -937,6 +937,106 @@ def _normalize_score_dict(raw: dict[str, Any] | None) -> tuple[float | None, dic
     return overall, lenses
 
 
+_CID_FULL_RE = re.compile(r"^\(cid:(\d+)\)$")
+_CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
+_BULLET_CID_NUMS = frozenset({"127", "149", "183", "8226"})
+_MAX_LAYOUT_PAGES = 10
+_MAX_LAYOUT_WORDS_PER_PAGE = 1500
+_MAX_LAYOUT_RULES_PER_PAGE = 40
+
+
+def _extract_pdf_pages_layout_bytes(pdf_bytes: bytes) -> list[dict[str, Any]]:
+    """Extract per-page word geometry and horizontal rules from PDF bytes (render.js schema)."""
+    import pdfplumber
+
+    pages_layout: list[dict[str, Any]] = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page_no, page in enumerate(pdf.pages[:_MAX_LAYOUT_PAGES], start=1):
+            width = round(float(page.width), 2)
+            height = round(float(page.height), 2)
+
+            words: list[dict[str, Any]] = []
+            raw_words = page.extract_words(extra_attrs=["fontname", "size"]) or []
+            for w in raw_words:
+                if len(words) >= _MAX_LAYOUT_WORDS_PER_PAGE:
+                    break
+                text = str(w.get("text") or "")
+                if not text:
+                    continue
+                x0 = float(w.get("x0", 0.0))
+                x1 = float(w.get("x1", 0.0))
+                top = float(w.get("top", 0.0))
+                bottom = float(w.get("bottom", 0.0))
+
+                cid_match = _CID_FULL_RE.fullmatch(text.strip())
+                if cid_match is not None:
+                    has_following_word = any(
+                        other is not w
+                        and abs(float(other.get("top", 0.0)) - top) <= 3.5
+                        and float(other.get("x0", 0.0)) > x0
+                        for other in raw_words
+                    )
+                    if cid_match.group(1) in _BULLET_CID_NUMS or has_following_word:
+                        text = "•"
+                    else:
+                        continue
+                elif _CID_TOKEN_RE.search(text):
+                    text = _CID_TOKEN_RE.sub("", text).strip()
+                    if not text:
+                        continue
+
+                size_raw = w.get("size")
+                size = float(size_raw) if size_raw is not None else max(0.0, bottom - top)
+                fontname = str(w.get("fontname") or "").lower()
+                words.append(
+                    {
+                        "t": text,
+                        "x0": round(x0, 1),
+                        "x1": round(x1, 1),
+                        "top": round(top, 1),
+                        "bottom": round(bottom, 1),
+                        "s": round(size, 1),
+                        "b": "bold" in fontname,
+                        "i": ("italic" in fontname or "oblique" in fontname),
+                    }
+                )
+
+            rules: list[dict[str, Any]] = []
+            seen_rules: set[tuple[float, float, float]] = set()
+            for obj in (*(page.lines or ()), *(page.rects or ())):
+                if len(rules) >= _MAX_LAYOUT_RULES_PER_PAGE:
+                    break
+                x0 = float(obj.get("x0", 0.0))
+                x1 = float(obj.get("x1", 0.0))
+                top = float(obj.get("top", 0.0))
+                bottom = float(obj.get("bottom", 0.0))
+                w_span = abs(x1 - x0)
+                h_span = abs(bottom - top)
+                if h_span <= 3.0 and w_span >= 80.0:
+                    key = (
+                        round(min(x0, x1), 1),
+                        round(max(x0, x1), 1),
+                        round(min(top, bottom), 1),
+                    )
+                    if key in seen_rules:
+                        continue
+                    seen_rules.add(key)
+                    rules.append({"x0": key[0], "x1": key[1], "y": key[2]})
+
+            pages_layout.append(
+                {
+                    "page_no": page_no,
+                    "width": width,
+                    "height": height,
+                    "words": words,
+                    "rules": rules,
+                    "overlays": [],
+                    "inserts": [],
+                }
+            )
+    return pages_layout
+
+
 def _build_and_verify_pipeline(
     ast_dict: dict[str, Any],
     style_dict: dict[str, Any] | None,
@@ -944,6 +1044,7 @@ def _build_and_verify_pipeline(
     ats_profile: str,
     source_text: str | None,
     before_scores: dict[str, Any] | None,
+    include_layout: bool = False,
 ) -> dict[str, Any]:
     """Run render + pypdf extraction + CID check + token retention + 5-lens scoring."""
     from cv_tailor import ats_score
@@ -1035,7 +1136,7 @@ def _build_and_verify_pipeline(
             if k in before_lenses
         }
 
-    return {
+    out: dict[str, Any] = {
         "pdf_bytes": pdf_bytes,
         "page_count": page_count,
         "token_retention_pct": token_retention_pct,
@@ -1047,6 +1148,12 @@ def _build_and_verify_pipeline(
         "delta_lenses": delta_lenses,
         "warnings": warnings,
     }
+    if include_layout:
+        try:
+            out["pages_layout"] = _extract_pdf_pages_layout_bytes(pdf_bytes)
+        except Exception:
+            out["pages_layout"] = []
+    return out
 
 
 def _child_build_worker(
@@ -1057,6 +1164,7 @@ def _child_build_worker(
     source_text: str | None,
     before_scores: dict[str, Any] | None,
     conn: Any,
+    include_layout: bool = False,
 ) -> None:
     """Isolated child entrypoint executed via multiprocessing 'spawn'."""
     try:
@@ -1068,6 +1176,7 @@ def _child_build_worker(
             ats_profile=ats_profile,
             source_text=source_text,
             before_scores=before_scores,
+            include_layout=include_layout,
         )
         conn.send({"ok": True, "result": result})
     except Exception as err:
@@ -1094,6 +1203,7 @@ def build_and_verify_pdf_sandboxed(
     ats_profile: str = "generic",
     source_text: str | None = None,
     before_scores: dict[str, Any] | None = None,
+    include_layout: bool = False,
 ) -> dict[str, Any]:
     """Build ATS PDF and run full pypdf + 5-lens verification in one isolated child.
 
@@ -1121,6 +1231,7 @@ def build_and_verify_pdf_sandboxed(
                 ats_profile=ats_profile,
                 source_text=source_text,
                 before_scores=before_scores,
+                include_layout=include_layout,
             )
         except PdfBuildError:
             raise
@@ -1135,7 +1246,16 @@ def build_and_verify_pdf_sandboxed(
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     proc = ctx.Process(
         target=_child_build_worker,
-        args=(ast_payload, style_payload, jd_text, ats_profile, source_text, before_scores, child_conn),
+        args=(
+            ast_payload,
+            style_payload,
+            jd_text,
+            ats_profile,
+            source_text,
+            before_scores,
+            child_conn,
+            include_layout,
+        ),
         daemon=True,
     )
     # Cap glibc arenas and BLAS/OMP thread pools in the spawned child so VmSize stays well under RLIMIT_AS.

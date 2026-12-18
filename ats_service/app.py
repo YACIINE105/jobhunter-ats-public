@@ -7,6 +7,7 @@ ADR 0005 compliant: imports ONLY from ``jh_core`` and ``cv_tailor`` (zero
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -781,7 +782,7 @@ def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, str]]:
 
 
 @app.post("/api/v1/pdf/build")
-async def build_pdf(request: Request) -> Response:
+async def build_pdf(request: Request, response_format: str = "pdf") -> Response:
     # 1. Stream raw request body with strict 256 KB cap
     chunks: list[bytes] = []
     total_bytes = 0
@@ -887,6 +888,7 @@ async def build_pdf(request: Request) -> Response:
     except TimeoutError as exc:
         raise _WorkerBusyError() from exc
     try:
+        want_json = (response_format or "pdf").strip().lower() == "json"
         result = await asyncio.to_thread(
             build_and_verify_pdf_sandboxed,
             validated.ast.model_dump(mode="python"),
@@ -895,6 +897,7 @@ async def build_pdf(request: Request) -> Response:
             (ats_profile_raw or "generic").strip() or "generic",
             source_text_raw,
             before_scores_raw,
+            want_json,
         )
     finally:
         _WORKER_SEM.release()
@@ -910,6 +913,21 @@ async def build_pdf(request: Request) -> Response:
         "delta_lenses": result.get("delta_lenses"),
         "warnings": result.get("warnings", []),
     }
+    if want_json:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "verification": verification_meta,
+                "pages_layout": result.get("pages_layout") or [],
+                "pdf_base64": base64.b64encode(result["pdf_bytes"]).decode("ascii"),
+                "filename": "ats-optimized-cv.pdf",
+            },
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     verification_header = json.dumps(
         verification_meta, ensure_ascii=True, separators=(",", ":")
     )

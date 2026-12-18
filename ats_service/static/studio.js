@@ -100,6 +100,8 @@
       accentHex: ACCENT_PRESETS[0].hex,
       cachedBlob: null,
       cachedVerification: null,
+      editedPagesLayout: null,
+      cachedFilename: DOWNLOAD_FILENAME,
       version: 0,
       building: false,
     };
@@ -155,6 +157,7 @@
     session.version += 1;
     session.cachedBlob = null;
     session.cachedVerification = null;
+    session.editedPagesLayout = null;
     dispatchStudioStateChange(checkData, { type: "metric-edit", id, text: nextText });
     return true;
   }
@@ -168,6 +171,7 @@
     session.version += 1;
     session.cachedBlob = null;
     session.cachedVerification = null;
+    session.editedPagesLayout = null;
     dispatchStudioStateChange(checkData, { type: "metric-undo", id, text: original });
     return original;
   }
@@ -185,6 +189,7 @@
     session.version += 1;
     session.cachedBlob = null;
     session.cachedVerification = null;
+    session.editedPagesLayout = null;
     dispatchStudioStateChange(checkData, { type: "metric-skip", id, skipped: flag });
     return flag;
   }
@@ -217,8 +222,266 @@
     session.version += 1;
     session.cachedBlob = null;
     session.cachedVerification = null;
+    session.editedPagesLayout = null;
     dispatchStudioStateChange(checkData, { type: "skill-placements", placements: applied });
     return applied.length;
+  }
+
+  function getAppliedSummaryCounts(checkData) {
+    const session = getSession(checkData);
+    if (!session) return { bullets: 0, skills: 0, total: 0 };
+    let bullets = 0;
+    for (const [id, editedVal] of session.metricEdits.entries()) {
+      const edited = String(editedVal || "").trim();
+      const orig = String(session.metricOriginals.get(id) || "").trim();
+      if (edited && edited !== orig) {
+        bullets += 1;
+      }
+    }
+    const skills = session.skillPlacements.size;
+    return { bullets, skills, total: bullets + skills };
+  }
+
+  function decodeBase64ToPdfBlob(base64Str) {
+    const binStr = atob(String(base64Str || ""));
+    const len = binStr.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: "application/pdf" });
+  }
+
+  function assembleBuildPayload(checkData) {
+    const state = getSession(checkData);
+    if (!state) {
+      throw new Error("No CV data available to build.");
+    }
+    const cvAstBundle =
+      checkData?.cv_ast && typeof checkData.cv_ast === "object" ? checkData.cv_ast : {};
+    const baseAst =
+      cvAstBundle.ast && typeof cvAstBundle.ast === "object" ? cvAstBundle.ast : {};
+    const safeFixes = Array.isArray(cvAstBundle.safe_fixes) ? cvAstBundle.safe_fixes : [];
+    const metricPrompts = Array.isArray(cvAstBundle.metric_prompts)
+      ? cvAstBundle.metric_prompts
+      : [];
+    const unclassifiedBlocks = Array.isArray(baseAst.unclassified_blocks)
+      ? baseAst.unclassified_blocks
+      : [];
+
+    const ast = sanitizeAstForBuild(baseAst);
+    ast.header.headline = String(state.headline || "").trim();
+
+    // Apply checked weak_verb safe fixes first
+    for (const fix of safeFixes) {
+      if (!state.safeFixEnabled.get(fix.id)) continue;
+      if (fix.kind === "weak_verb" && fix.target_path && fix.after) {
+        setBulletByPath(ast, fix.target_path, fix.after);
+      }
+    }
+
+    // Apply explicit user metric edits (user edits take precedence)
+    for (const mp of metricPrompts) {
+      const edited = String(state.metricEdits.get(mp.id) || "").trim();
+      const orig = String(state.metricOriginals.get(mp.id) || "").trim();
+      if (edited && edited !== orig) {
+        if (!setBulletByPath(ast, mp.target_path, edited)) {
+          throw new Error("Applied edit could not be serialized to a valid CV bullet target.");
+        }
+      }
+    }
+
+    // Append opt-in skills to flat ast.skills and categorized ast.skill_groups
+    const seenSkills = new Set(ast.skills.map((s) => s.toLowerCase()));
+    const groupsByLow = new Map();
+    for (const grp of ast.skill_groups) {
+      groupsByLow.set(grp.category.toLowerCase(), grp);
+    }
+    for (const skill of state.selectedSkills) {
+      const key = skill.toLowerCase();
+      if (!seenSkills.has(key) && ast.skills.length < MAX_SKILLS) {
+        seenSkills.add(key);
+        ast.skills.push(skill);
+      }
+      const placement = state.skillPlacements.get(skill);
+      const targetCat =
+        placement && typeof placement.category === "string" && placement.category.trim()
+          ? placement.category.trim()
+          : ast.skill_groups.length > 0
+            ? "Additional Skills"
+            : "";
+      if (targetCat) {
+        const catLow = targetCat.toLowerCase();
+        let grp = groupsByLow.get(catLow);
+        if (!grp) {
+          grp = { category: targetCat, items: [] };
+          ast.skill_groups.push(grp);
+          groupsByLow.set(catLow, grp);
+        }
+        const existsInGrp = grp.items.some((it) => it.toLowerCase() === key);
+        if (!existsInGrp) {
+          grp.items.push(skill);
+        }
+      }
+    }
+
+    // Apply rescue tray decisions for unclassified_blocks[]
+    for (const blk of unclassifiedBlocks) {
+      const decision = state.rescueDecisions.get(blk.id) || "additional";
+      const text = String(blk.text || "").trim();
+      if (!text || decision === "dismiss") continue;
+
+      if (decision === "summary") {
+        const joined = ast.summary ? ast.summary + " " + text : text;
+        ast.summary = joined.slice(0, MAX_SUMMARY_CHARS);
+      } else if (decision === "skills") {
+        const parts = text
+          .split(/[,|•;]+/)
+          .map((p) => p.trim())
+          .filter((p) => p && p.length <= 120);
+        for (const part of parts) {
+          const key = part.toLowerCase();
+          if (!seenSkills.has(key) && ast.skills.length < MAX_SKILLS) {
+            seenSkills.add(key);
+            ast.skills.push(part);
+          }
+        }
+      } else if (ast.additional.length < MAX_ADDITIONAL) {
+        ast.additional.push(text.slice(0, 500));
+      }
+    }
+
+    const payload = {
+      ast,
+      style: {
+        accent_hex: state.accentHex,
+        density: state.density,
+        page_size: state.pageSize,
+      },
+      template: "classic",
+      filename: DOWNLOAD_FILENAME,
+      ats_profile:
+        typeof checkData?.ats_profile === "string" && checkData.ats_profile.trim()
+          ? checkData.ats_profile.trim()
+          : "generic",
+    };
+
+    const beforeScores = {};
+    if (typeof checkData?.overall_score === "number") {
+      beforeScores.overall_score = checkData.overall_score;
+    } else if (typeof checkData?.score === "number") {
+      beforeScores.overall_score = checkData.score;
+    }
+    if (checkData?.lenses && typeof checkData.lenses === "object") {
+      beforeScores.lenses = checkData.lenses;
+    }
+    if (Object.keys(beforeScores).length > 0) {
+      payload.before_scores = beforeScores;
+    }
+
+    let jdText = typeof checkData?.jd_text === "string" ? checkData.jd_text.trim() : "";
+    if (!jdText) {
+      const fullJdEl = document.getElementById("full-jd-text");
+      const jdOnlyEl = document.getElementById("jd-only-text");
+      jdText =
+        (fullJdEl && typeof fullJdEl.value === "string" ? fullJdEl.value.trim() : "") ||
+        (jdOnlyEl && typeof jdOnlyEl.value === "string" ? jdOnlyEl.value.trim() : "");
+    }
+    if (jdText) {
+      payload.jd_text = jdText;
+    }
+
+    return payload;
+  }
+
+  async function buildAndRefreshPreview(checkData) {
+    const session = getSession(checkData);
+    if (!session) {
+      throw new Error("No CV data available to build.");
+    }
+    if (session.building) {
+      throw new Error("A PDF build is already in progress. Please wait.");
+    }
+
+    for (const [id, val] of session.metricEdits.entries()) {
+      const edited = String(val || "").trim();
+      const orig = String(session.metricOriginals.get(id) || "").trim();
+      if (edited && edited !== orig && PLACEHOLDER_RE.test(edited)) {
+        throw new Error(
+          "Replace or remove placeholder tokens like [XX%] or [TBD] before building your PDF."
+        );
+      }
+    }
+
+    const buildVersion = session.version;
+    session.building = true;
+    try {
+      const payload = assembleBuildPayload(checkData);
+      const res = await fetch(BUILD_ENDPOINT + "?response_format=json", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        let errPayload = null;
+        try {
+          errPayload = await res.json();
+        } catch (_e) {
+          errPayload = null;
+        }
+        throw new Error(extractErrorMessage(res.status, errPayload));
+      }
+
+      const data = await res.json();
+      const blob = decodeBase64ToPdfBlob(data && data.pdf_base64);
+      const verification =
+        data && data.verification && typeof data.verification === "object"
+          ? data.verification
+          : null;
+      const pagesLayout = Array.isArray(data && data.pages_layout) ? data.pages_layout : [];
+      const filename =
+        data && typeof data.filename === "string" && data.filename.trim()
+          ? data.filename.trim()
+          : DOWNLOAD_FILENAME;
+
+      if (session.version === buildVersion) {
+        session.cachedBlob = blob;
+        session.cachedVerification = verification;
+        session.editedPagesLayout = pagesLayout;
+        session.cachedFilename = filename;
+        dispatchStudioStateChange(checkData, {
+          type: "pdf-built",
+          verification,
+          pages_layout: pagesLayout,
+          filename,
+        });
+      }
+
+      return { verification, pages_layout: pagesLayout, blob, filename };
+    } catch (err) {
+      if (err instanceof Error) throw err;
+      throw new Error("Network error while building the PDF. Please check your connection and retry.");
+    } finally {
+      session.building = false;
+    }
+  }
+
+  function downloadCachedPdf(checkData) {
+    const session = getSession(checkData);
+    if (!session || !session.cachedBlob) return false;
+    const url = URL.createObjectURL(session.cachedBlob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = session.cachedFilename || DOWNLOAD_FILENAME;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
   }
 
   function getAppliedSkillPlacements(checkData) {
@@ -720,9 +983,11 @@
       state.version += 1;
       state.cachedBlob = null;
       state.cachedVerification = null;
+      state.editedPagesLayout = null;
       if (downloadBtn) downloadBtn.disabled = true;
       clearNode(proofCard);
       proofCard.hidden = true;
+      dispatchStudioStateChange(checkData, { type: "cache-invalidated" });
     }
 
     function showError(msg) {
@@ -1444,129 +1709,7 @@
     downloadBtn.disabled = !state.cachedBlob;
 
     function assembleRequestPayload() {
-      const ast = sanitizeAstForBuild(baseAst);
-      ast.header.headline = String(state.headline || "").trim();
-
-      // Apply checked weak_verb safe fixes first
-      for (const fix of safeFixes) {
-        if (!state.safeFixEnabled.get(fix.id)) continue;
-        if (fix.kind === "weak_verb" && fix.target_path && fix.after) {
-          setBulletByPath(ast, fix.target_path, fix.after);
-        }
-      }
-
-      // Apply explicit user metric edits (user edits take precedence)
-      for (const mp of metricPrompts) {
-        const edited = String(state.metricEdits.get(mp.id) || "").trim();
-        const orig = String(state.metricOriginals.get(mp.id) || "").trim();
-        if (edited && edited !== orig) {
-          if (!setBulletByPath(ast, mp.target_path, edited)) {
-            throw new Error("Applied edit could not be serialized to a valid CV bullet target.");
-          }
-        }
-      }
-
-      // Append opt-in skills to flat ast.skills and categorized ast.skill_groups
-      const seenSkills = new Set(ast.skills.map((s) => s.toLowerCase()));
-      const groupsByLow = new Map();
-      for (const grp of ast.skill_groups) {
-        groupsByLow.set(grp.category.toLowerCase(), grp);
-      }
-      for (const skill of state.selectedSkills) {
-        const key = skill.toLowerCase();
-        if (!seenSkills.has(key) && ast.skills.length < MAX_SKILLS) {
-          seenSkills.add(key);
-          ast.skills.push(skill);
-        }
-        const placement = state.skillPlacements.get(skill);
-        const targetCat =
-          placement && typeof placement.category === "string" && placement.category.trim()
-            ? placement.category.trim()
-            : ast.skill_groups.length > 0
-              ? "Additional Skills"
-              : "";
-        if (targetCat) {
-          const catLow = targetCat.toLowerCase();
-          let grp = groupsByLow.get(catLow);
-          if (!grp) {
-            grp = { category: targetCat, items: [] };
-            ast.skill_groups.push(grp);
-            groupsByLow.set(catLow, grp);
-          }
-          const existsInGrp = grp.items.some((it) => it.toLowerCase() === key);
-          if (!existsInGrp) {
-            grp.items.push(skill);
-          }
-        }
-      }
-
-      // Apply rescue tray decisions for unclassified_blocks[]
-      for (const blk of unclassifiedBlocks) {
-        const decision = state.rescueDecisions.get(blk.id) || "additional";
-        const text = String(blk.text || "").trim();
-        if (!text || decision === "dismiss") continue;
-
-        if (decision === "summary") {
-          const joined = ast.summary ? ast.summary + " " + text : text;
-          ast.summary = joined.slice(0, MAX_SUMMARY_CHARS);
-        } else if (decision === "skills") {
-          const parts = text
-            .split(/[,|•;]+/)
-            .map((p) => p.trim())
-            .filter((p) => p && p.length <= 120);
-          for (const part of parts) {
-            const key = part.toLowerCase();
-            if (!seenSkills.has(key) && ast.skills.length < MAX_SKILLS) {
-              seenSkills.add(key);
-              ast.skills.push(part);
-            }
-          }
-        } else if (ast.additional.length < MAX_ADDITIONAL) {
-          ast.additional.push(text.slice(0, 500));
-        }
-      }
-
-      const payload = {
-        ast,
-        style: {
-          accent_hex: state.accentHex,
-          density: state.density,
-          page_size: state.pageSize,
-        },
-        template: "classic",
-        filename: DOWNLOAD_FILENAME,
-        ats_profile:
-          typeof checkData?.ats_profile === "string" && checkData.ats_profile.trim()
-            ? checkData.ats_profile.trim()
-            : "generic",
-      };
-
-      const beforeScores = {};
-      if (typeof checkData?.overall_score === "number") {
-        beforeScores.overall_score = checkData.overall_score;
-      } else if (typeof checkData?.score === "number") {
-        beforeScores.overall_score = checkData.score;
-      }
-      if (checkData?.lenses && typeof checkData.lenses === "object") {
-        beforeScores.lenses = checkData.lenses;
-      }
-      if (Object.keys(beforeScores).length > 0) {
-        payload.before_scores = beforeScores;
-      }
-
-      let jdText = typeof checkData?.jd_text === "string" ? checkData.jd_text.trim() : "";
-      if (!jdText) {
-        const fullJdEl = document.getElementById("full-jd-text");
-        const jdOnlyEl = document.getElementById("jd-only-text");
-        jdText =
-          (fullJdEl && typeof fullJdEl.value === "string" ? fullJdEl.value.trim() : "") ||
-          (jdOnlyEl && typeof jdOnlyEl.value === "string" ? jdOnlyEl.value.trim() : "");
-      }
-      if (jdText) {
-        payload.jd_text = jdText;
-      }
-
-      return payload;
+      return assembleBuildPayload(checkData);
     }
 
     buildBtn.addEventListener("click", async () => {
@@ -1631,6 +1774,7 @@
         state.cachedBlob = pdfBlob;
         state.cachedVerification = verification;
         downloadBtn.disabled = false;
+        dispatchStudioStateChange(checkData, { type: "pdf-built", verification });
 
         renderProofCard(proofCard, verification, checkData);
         proofCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1646,15 +1790,7 @@
     });
 
     downloadBtn.addEventListener("click", () => {
-      if (!state.cachedBlob) return;
-      const url = URL.createObjectURL(state.cachedBlob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = DOWNLOAD_FILENAME;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadCachedPdf(checkData);
     });
 
     footer.appendChild(buildBtn);
@@ -1725,6 +1861,9 @@
     isPromptSkipped,
     applySkillPlacements,
     getAppliedSkillPlacements,
+    getAppliedSummaryCounts,
+    buildAndRefreshPreview,
+    downloadCachedPdf,
     formatXyzBullet,
     formatXyzBulletDetailed,
   };
