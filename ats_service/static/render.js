@@ -1907,6 +1907,28 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       addSkillsToggle.type = "button";
       addSkillsToggle.setAttribute("aria-expanded", "false");
       cardActions.appendChild(addSkillsToggle);
+
+      const insertBuildShortcut = el(
+        "button",
+        "ats-inline-action-btn ats-inline-build-btn",
+        "Review & build PDF"
+      );
+      insertBuildShortcut.type = "button";
+      insertBuildShortcut.hidden = true;
+      insertBuildShortcut.addEventListener("click", () => {
+        if (window.AtsFixStudio && typeof window.AtsFixStudio.open === "function") {
+          window.AtsFixStudio.open(checkData);
+        }
+      });
+      cardActions.appendChild(insertBuildShortcut);
+
+      const appliedSkillsBox = el("div", "ats-inline-applied-preview");
+      appliedSkillsBox.hidden = true;
+      const appliedSkillsLabel = el("span", "ats-inline-applied-label", "APPLIED SKILLS");
+      const appliedSkillsText = el("span", "ats-inline-applied-text", "");
+      appliedSkillsBox.appendChild(appliedSkillsLabel);
+      appliedSkillsBox.appendChild(appliedSkillsText);
+      insertArticle.appendChild(appliedSkillsBox);
       insertArticle.appendChild(cardActions);
 
       const insertPanel = el("div", "ats-inline-insert-panel");
@@ -2230,6 +2252,31 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         }
       });
 
+      const renderAppliedSkillsSummary = (placements) => {
+        if (!Array.isArray(placements) || placements.length === 0) {
+          appliedSkillsBox.hidden = true;
+          insertBuildShortcut.hidden = true;
+          addSkillsToggle.textContent = "Add Skills →";
+          return;
+        }
+        const byCat = new Map();
+        for (const p of placements) {
+          const cat = String(p?.category || "Additional Skills").trim();
+          const sk = String(p?.skill || "").trim();
+          if (!sk) continue;
+          if (!byCat.has(cat)) byCat.set(cat, []);
+          byCat.get(cat).push(sk);
+        }
+        const summaryParts = [];
+        for (const [cat, skillsList] of byCat.entries()) {
+          summaryParts.push(`${cat}: ${skillsList.join(", ")}`);
+        }
+        appliedSkillsText.textContent = summaryParts.join(" · ");
+        appliedSkillsBox.hidden = false;
+        insertBuildShortcut.hidden = false;
+        addSkillsToggle.textContent = "Edit skills";
+      };
+
       applyCategoriesBtn.addEventListener("click", () => {
         const placementsToApply = [];
         for (const sk of selectedSkills) {
@@ -2243,6 +2290,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           }
         }
         if (placementsToApply.length === 0) return;
+        let appliedOk = false;
         if (
           window.AtsFixStudio &&
           typeof window.AtsFixStudio.applySkillPlacements === "function"
@@ -2253,6 +2301,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           );
           if (appliedCount > 0) {
             isApplied = true;
+            appliedOk = true;
             setPlaceStatus(
               `Applied ${pluralize(appliedCount, "skill")} to CV categories.`,
               "done"
@@ -2261,11 +2310,18 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
           }
         } else {
           isApplied = true;
+          appliedOk = true;
           setPlaceStatus(
             `Applied ${pluralize(placementsToApply.length, "skill")}.`,
             "done"
           );
           syncInsertCardBadge();
+        }
+        if (appliedOk) {
+          renderAppliedSkillsSummary(placementsToApply);
+          insertPanel.hidden = true;
+          addSkillsToggle.setAttribute("aria-expanded", "false");
+          insertBuildShortcut.focus();
         }
       });
 
