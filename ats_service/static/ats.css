@@ -1625,6 +1625,40 @@
   outline: none;
 }
 
+.ats-svg-hl-group {
+  cursor: pointer;
+  outline: none;
+}
+
+.ats-svg-hl-group:hover .ats-svg-hl--edit,
+.ats-svg-hl-group:hover .ats-svg-hl--warn {
+  fill: rgba(254, 243, 199, 0.94);
+  stroke: #b45309;
+  stroke-width: 1.3;
+}
+
+.ats-svg-hl-group:hover .ats-svg-hl--good {
+  fill: rgba(236, 252, 203, 0.9);
+  stroke: #4d7c0f;
+  stroke-width: 1.2;
+}
+
+.ats-svg-hl-group.is-active .ats-svg-hl {
+  fill: rgba(217, 255, 0, 0.55);
+  stroke: #111110;
+  stroke-width: 1.8;
+}
+
+.ats-svg-hl-group.ats-svg-hl--muted {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ats-svg-hl-group:focus-visible .ats-svg-hl {
+  stroke: #111110;
+  stroke-width: 2;
+}
+
 .ats-svg-pin-bg {
   fill: #111110;
 }
@@ -3541,6 +3575,258 @@ article.ats-cvp-note.is-editing .ats-inline-action-btn--edit:hover {
   }
   .ats-inline-apply-btn,
   .ats-inline-cancel-btn {
+    width: 100%;
+  }
+}
+
+/* D4-WP4: FreeAI XYZ status badge, Headline Alignment Card, Categorized Skill Placements */
+.ats-inline-xyz-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ats-inline-xyz-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  background: #f4f4f5;
+  color: #3f3f46;
+  border: 1px solid #d4d4d8;
+}
+
+.ats-inline-xyz-badge[hidden] {
+  display: none;
+}
+
+.ats-inline-xyz-badge--freeai {
+  background: #ecfccb;
+  color: #365314;
+  border-color: #a3e635;
+}
+
+.ats-inline-xyz-badge--local {
+  background: #f4f4f5;
+  color: #3f3f46;
+  border-color: #d4d4d8;
+}
+
+.ats-inline-xyz-badge--pending {
+  background: #fef9c3;
+  color: #854d0e;
+  border-color: #fde047;
+}
+
+.ats-studio-headline-card {
+  border: 1px solid #e4e4e7;
+  border-radius: 12px;
+  padding: 14px;
+  background: #fafaf9;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ats-studio-headline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ats-studio-input {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid #d4d4d8;
+  border-radius: 10px;
+  font-family: inherit;
+  font-size: 15px;
+  color: #111110;
+  background: #ffffff;
+}
+
+.ats-studio-input:focus-visible {
+  outline: 3px solid #d9ff00;
+  outline-offset: 1px;
+  border-color: #111110;
+}
+
+.ats-studio-role-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ats-studio-role-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+  font-size: 12.5px;
+  font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ats-studio-role-pill[hidden],
+.ats-studio-role-status[hidden],
+.ats-studio-skill-place-status[hidden],
+.ats-studio-skill-placements[hidden],
+.ats-studio-skill-cat-input[hidden] {
+  display: none;
+}
+
+.ats-studio-role-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ats-studio-role-btn,
+.ats-studio-place-skills-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid #111110;
+  background: #ffffff;
+  color: #111110;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ats-studio-role-btn:hover:not(:disabled),
+.ats-studio-place-skills-btn:hover:not(:disabled) {
+  background: #111110;
+  color: #d9ff00;
+}
+
+.ats-studio-role-btn--ai {
+  background: #111110;
+  color: #d9ff00;
+}
+
+.ats-studio-role-btn--ai:hover:not(:disabled) {
+  background: #27272a;
+  color: #e3ff00;
+}
+
+.ats-studio-role-btn:disabled,
+.ats-studio-place-skills-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ats-studio-role-status,
+.ats-studio-skill-place-status {
+  font-size: 12.5px;
+  color: #52525b;
+}
+
+.ats-studio-skill-place-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.ats-studio-skill-placements {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #e4e4e7;
+  border-radius: 10px;
+  background: #fafaf9;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ats-studio-skill-placements-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #3f3f46;
+}
+
+.ats-studio-skill-placement-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ats-studio-skill-placement-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #e4e4e7;
+}
+
+.ats-studio-skill-placement-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111110;
+  overflow-wrap: anywhere;
+}
+
+.ats-studio-skill-placement-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ats-studio-skill-cat-select,
+.ats-studio-skill-cat-input {
+  min-height: 40px;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .ats-studio-headline-card,
+  .ats-studio-skill-placements,
+  .ats-studio-skill-placement-row {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .ats-studio-input,
+  .ats-studio-skill-cat-select,
+  .ats-studio-skill-cat-input {
+    font-size: 16px;
+    min-height: 44px;
+    width: 100%;
+  }
+  .ats-studio-role-actions,
+  .ats-studio-skill-placement-controls {
+    width: 100%;
+  }
+  .ats-studio-role-btn,
+  .ats-studio-place-skills-btn {
+    min-height: 44px;
     width: 100%;
   }
 }

@@ -6,3 +6,4 @@ python-docx
 pypdf
 pyyaml
 fpdf2>=2.8,<3
+httpx>=0.27,<1

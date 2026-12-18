@@ -152,6 +152,70 @@ _MISSING_HEADINGS_ISSUE_RE = re.compile(
     re.I,
 )
 
+_ROLE_SEPARATOR_RE = re.compile(r"(?:\s(?:\||·)\s|\s[–—]\s(?=[A-Z]))")
+_PAGE_NUMBER_RE = re.compile(r"^(?:page\s*)?\d+(?:\s*/\s*\d+)?$", re.I)
+
+_EMOJI_RE = re.compile(
+    r"[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D]+"
+)
+_TITLE_LEADING_NOISE_RE = re.compile(
+    r"^(?:we(?:'|’)?re\s+hiring|we\s+are\s+hiring|now\s+hiring|urgently\s+hiring|"
+    r"hiring\s+now|hiring|immediate\s+opening|open\s+role|job\s+title|position|role)"
+    r"\s*[:!\-–—|·]*\s*",
+    re.I,
+)
+_TITLE_TRAILING_NOISE_RE = re.compile(
+    r"\s*(?:[-–—|·!]\s*(?:join\b.*|apply\s+now\b.*|come\s+build\b.*|"
+    r"we(?:'|’)?re\s+hiring\b.*|hiring\b.*))$",
+    re.I,
+)
+_TITLE_EDGE_PUNCT_RE = re.compile(r"^[\s\-–—|·!:]+|[\s\-–—|·!:]+$")
+
+_SENIORITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "junior",
+        "senior",
+        "staff",
+        "principal",
+        "lead",
+        "intern",
+        "internship",
+        "trainee",
+        "entry",
+        "level",
+        "mid",
+        "associate",
+        "graduate",
+        "founding",
+        "head",
+        "chief",
+        "vp",
+        "director",
+        "i",
+        "ii",
+        "iii",
+        "iv",
+        "v",
+        "jr",
+        "sr",
+    }
+)
+_TITLE_STOPWORDS: frozenset[str] = frozenset(
+    {"of", "in", "for", "and", "the", "a", "an", "to", "with", "at", "on"}
+)
+_TITLE_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bmachine\s+learning\b", re.I), "ml"),
+    (re.compile(r"\bartificial\s+intelligence\b", re.I), "ai"),
+    (re.compile(r"\bnatural\s+language\s+processing\b", re.I), "nlp"),
+    (re.compile(r"\bsite\s+reliability\s+engineer(?:ing)?\b", re.I), "sre"),
+    (re.compile(r"\bfull[\s-]+stack\b", re.I), "fullstack"),
+    (re.compile(r"\bback[\s-]+end\b", re.I), "backend"),
+    (re.compile(r"\bfront[\s-]+end\b", re.I), "frontend"),
+    (re.compile(r"\bdev[\s-]+ops\b", re.I), "devops"),
+    (re.compile(r"\bswe\b", re.I), "software engineer"),
+    (re.compile(r"\bmle\b", re.I), "ml engineer"),
+)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -183,24 +247,173 @@ def _is_bold_line(word_spans: list[tuple[int, int, dict[str, Any]]] | None) -> b
     return (bold_count / len(word_spans)) >= 0.5
 
 
+def _is_all_caps_heading(stripped: str) -> bool:
+    letters = [ch for ch in stripped if ch.isalpha()]
+    return len(letters) >= 3 and all(ch.isupper() for ch in letters)
+
+
 def _is_role_or_project_header(
     line: str,
     word_spans: list[tuple[int, int, dict[str, Any]]] | None = None,
 ) -> bool:
     stripped = line.strip()
-    if not stripped:
+    if not stripped or _BULLET_RE.match(line):
         return False
     if _is_bold_line(word_spans):
         return True
     if _DATE_RANGE_RE.search(stripped):
         return True
+    if _ROLE_SEPARATOR_RE.search(stripped):
+        return True
     if (
         len(stripped) < 35
         and not _ACTION_VERB_START_RE.match(stripped)
-        and not _BULLET_RE.match(line)
+        and not stripped[0].islower()
+        and not stripped.endswith((".", ",", ";", "!", "?"))
     ):
         return True
     return False
+
+
+def _clean_target_title(raw_title: str) -> str:
+    text = _EMOJI_RE.sub(" ", raw_title or "")
+    text = _WS_RE.sub(" ", text).strip()
+    if not text:
+        return ""
+    for _ in range(3):
+        updated = _TITLE_LEADING_NOISE_RE.sub("", text).strip()
+        if updated == text:
+            break
+        text = updated
+    text = _TITLE_TRAILING_NOISE_RE.sub("", text).strip()
+    text = _TITLE_EDGE_PUNCT_RE.sub("", text).strip()
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _canonicalize_role_text(text: str) -> str:
+    norm = text.lower()
+    for pat, repl in _TITLE_ALIAS_PATTERNS:
+        norm = pat.sub(repl, norm)
+    norm = _NON_ALNUM_RE.sub(" ", norm)
+    return _WS_RE.sub(" ", norm).strip()
+
+
+def _is_headline_aligned(clean_title: str, visible_lines: list[str]) -> bool:
+    if not clean_title:
+        return True
+    top_raw = _WS_RE.sub(" ", " ".join(visible_lines[:15])).strip()
+    if not top_raw:
+        return False
+    if clean_title.lower() in top_raw.lower():
+        return True
+
+    title_canon = _canonicalize_role_text(clean_title)
+    core_tokens = [
+        tok
+        for tok in title_canon.split()
+        if tok not in _SENIORITY_TOKENS and tok not in _TITLE_STOPWORDS
+    ]
+    if not core_tokens:
+        return True
+
+    top_canon = _canonicalize_role_text(top_raw)
+    if " ".join(core_tokens) in top_canon:
+        return True
+    top_token_set = set(top_canon.split())
+    return all(tok in top_token_set for tok in core_tokens)
+
+
+def _bullet_body_x0(vl: dict[str, Any]) -> float:
+    word_spans = vl.get("word_spans") or []
+    bullet_match = vl.get("bullet_match")
+    if bullet_match is not None and word_spans:
+        body_start = bullet_match.start(2)
+        for s, e, w in word_spans:
+            if e > body_start:
+                return round(float(w.get("x0", vl["x0"])), 1)
+    return float(vl["x0"])
+
+
+def _is_pdf_bullet_continuation(
+    vl: dict[str, Any],
+    active_bullet: dict[str, Any] | None,
+    active_bullet_last: dict[str, Any] | None,
+) -> bool:
+    if active_bullet is None or active_bullet_last is None:
+        return False
+    if vl["section"] != active_bullet["section"]:
+        return False
+    stripped = vl["text"].strip()
+    if not stripped or _PAGE_NUMBER_RE.fullmatch(stripped):
+        return False
+    if vl.get("bullet_match") is not None:
+        return False
+    if _is_bold_line(vl.get("word_spans")) or _is_all_caps_heading(stripped):
+        return False
+    if _DATE_RANGE_RE.search(stripped) or _ROLE_SEPARATOR_RE.search(stripped):
+        return False
+    if abs(float(vl["size"]) - float(active_bullet["size"])) > 1.5:
+        return False
+
+    bullet_x0 = float(active_bullet["x0"])
+    body_x0 = _bullet_body_x0(active_bullet)
+    vl_x0 = float(vl["x0"])
+    if vl_x0 < bullet_x0 - 6.0 or vl_x0 > body_x0 + 24.0:
+        return False
+
+    prev_text = str(active_bullet_last["text"] or "").rstrip()
+    ends_sentence = prev_text.endswith((".", "!", "?"))
+
+    if vl["page_no"] == active_bullet_last["page_no"]:
+        prev_h = max(8.0, float(active_bullet_last["bottom"]) - float(active_bullet_last["top"]))
+        v_gap = float(vl["top"]) - float(active_bullet_last["bottom"])
+        line_step = float(vl["top"]) - float(active_bullet_last["top"])
+        if v_gap < -2.0 or line_step > max(16.0, prev_h * 1.8):
+            return False
+        if (
+            active_bullet.get("bullet_match") is None
+            and _ACTION_VERB_START_RE.match(stripped)
+            and ends_sentence
+        ):
+            return False
+        return True
+
+    if vl["page_no"] == active_bullet_last["page_no"] + 1:
+        starts_cont = stripped[0].islower() or stripped[0] in ",;)"
+        if ends_sentence and not starts_cont:
+            return False
+        if _ACTION_VERB_START_RE.match(stripped) and ends_sentence:
+            return False
+        return True
+
+    return False
+
+
+def _is_text_bullet_continuation(
+    line: str,
+    active_bullet_entry: dict[str, Any] | None,
+    prev_entry: dict[str, Any] | None,
+) -> bool:
+    if active_bullet_entry is None or prev_entry is None:
+        return False
+    if prev_entry.get("kind") == "blank":
+        return False
+    stripped = line.strip()
+    if not stripped or _PAGE_NUMBER_RE.fullmatch(stripped):
+        return False
+    if _BULLET_RE.match(line) or _is_all_caps_heading(stripped):
+        return False
+    if _DATE_RANGE_RE.search(stripped) or _ROLE_SEPARATOR_RE.search(stripped):
+        return False
+    prev_text = str(prev_entry.get("text") or "").rstrip()
+    ends_sentence = prev_text.endswith((".", "!", "?"))
+    if (
+        active_bullet_entry.get("_bullet_match") is None
+        and _ACTION_VERB_START_RE.match(stripped)
+        and ends_sentence
+    ):
+        return False
+    return True
 
 
 def _bullet_body_span(line: str, bullet_match: re.Match[str] | None) -> tuple[int, int, str]:
@@ -410,17 +623,22 @@ def _annotate_pages_layout(
     insertion_hints: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Attach exact bounding-box overlays to PDF pages and coordinates to insertion hints."""
-    annotated_pages: list[dict[str, Any]] = []
+    page_records: list[dict[str, Any]] = []
+    overlays_by_page: dict[int, list[dict[str, Any]]] = {}
     page_margins: dict[int, tuple[float, float, float]] = {}
     section_heading_vline: dict[str, dict[str, Any]] = {}
     section_last_vline: dict[str, dict[str, Any]] = {}
     first_page_vlines: list[dict[str, Any]] = []
+    all_vlines: list[dict[str, Any]] = []
     last_vline: dict[str, Any] | None = None
 
     current_section = "header"
     global_line_no = 0
     overlay_counter = 0
+    active_bullet: dict[str, Any] | None = None
+    active_bullet_last: dict[str, Any] | None = None
 
+    # Stage A: Group words into visual lines and classify across pages with continuation tracking
     for idx_p, raw_page in enumerate(pages_layout, start=1):
         page_no = int(raw_page.get("page_no") or idx_p)
         width = round(float(raw_page.get("width") or 612.0), 2)
@@ -435,34 +653,63 @@ def _annotate_pages_layout(
             margin_x0 = 36.0
             margin_x1 = round(max(36.0, width - 36.0), 1)
         page_margins[page_no] = (margin_x0, margin_x1, height)
+        overlays_by_page[page_no] = []
 
         vlines = _group_page_words_into_lines(words)
         for vl in vlines:
             global_line_no += 1
             line_text = vl["text"]
+            stripped = line_text.strip()
             word_spans = vl["word_spans"]
             bullet_match = _BULLET_RE.match(line_text)
             detected_sec = _detect_heading_section(line_text)
-            if detected_sec is not None:
-                current_section = detected_sec
-                kind = "heading"
-            elif bullet_match is not None:
-                kind = "bullet"
-            elif current_section in ("experience", "projects"):
-                if _is_role_or_project_header(line_text, word_spans):
-                    kind = "header"
-                elif _ACTION_VERB_START_RE.match(line_text):
-                    kind = "bullet"
-                else:
-                    kind = "text"
-            else:
-                kind = "text"
 
             vl["page_no"] = page_no
             vl["line_no"] = global_line_no
+            vl["bullet_match"] = bullet_match
+            vl["_continues_bullet"] = False
+            vl["_is_page_number"] = bool(_PAGE_NUMBER_RE.fullmatch(stripped))
+
+            if detected_sec is not None:
+                current_section = detected_sec
+                kind = "heading"
+                active_bullet = None
+                active_bullet_last = None
+            elif vl["_is_page_number"]:
+                kind = "text"
+            elif bullet_match is not None:
+                kind = "bullet"
+                if current_section in ("experience", "projects"):
+                    active_bullet = vl
+                    active_bullet_last = vl
+                else:
+                    active_bullet = None
+                    active_bullet_last = None
+            elif current_section in ("experience", "projects"):
+                vl["section"] = current_section
+                if _is_pdf_bullet_continuation(vl, active_bullet, active_bullet_last):
+                    kind = "text"
+                    vl["_continues_bullet"] = True
+                    active_bullet_last = vl
+                elif _is_role_or_project_header(line_text, word_spans):
+                    kind = "header"
+                    active_bullet = None
+                    active_bullet_last = None
+                elif _ACTION_VERB_START_RE.match(line_text):
+                    kind = "bullet"
+                    active_bullet = vl
+                    active_bullet_last = vl
+                else:
+                    kind = "text"
+                    active_bullet = None
+                    active_bullet_last = None
+            else:
+                kind = "text"
+                active_bullet = None
+                active_bullet_last = None
+
             vl["section"] = current_section
             vl["kind"] = kind
-            vl["bullet_match"] = bullet_match
 
             if kind == "heading":
                 section_heading_vline.setdefault(current_section, vl)
@@ -470,11 +717,51 @@ def _annotate_pages_layout(
             if page_no == 1:
                 first_page_vlines.append(vl)
             last_vline = vl
+            all_vlines.append(vl)
 
-        overlays: list[dict[str, Any]] = []
+        page_records.append(
+            {
+                "page_no": page_no,
+                "width": width,
+                "height": height,
+                "words": words,
+                "rules": rules,
+                "vlines": vlines,
+            }
+        )
 
-        # Pass 1: Weak opening verbs and matched JD skills per visual line
-        for vl in vlines:
+    # Stage B: Assemble full bullet groups across lines and page breaks
+    bullet_groups: list[tuple[dict[str, Any], list[dict[str, Any]], str]] = []
+    i = 0
+    while i < len(all_vlines):
+        vl = all_vlines[i]
+        if vl["kind"] == "bullet" and vl["section"] in ("experience", "projects"):
+            _b_start, _b_end, first_body = _bullet_body_span(vl["text"], vl["bullet_match"])
+            group = [vl]
+            bullet_body_parts = [first_body.strip()]
+            j = i + 1
+            while j < len(all_vlines):
+                nxt = all_vlines[j]
+                if nxt.get("_is_page_number"):
+                    j += 1
+                    continue
+                if not nxt.get("_continues_bullet") or nxt["section"] != vl["section"]:
+                    break
+                group.append(nxt)
+                bullet_body_parts.append(nxt["text"].strip())
+                j += 1
+            full_body = " ".join(p for p in bullet_body_parts if p)
+            vl["_full_body"] = full_body
+            bullet_groups.append((vl, group, full_body))
+            i = j
+        else:
+            i += 1
+
+    # Stage C1 (Pass 1): Precise weak opening verbs and matched JD skills per visual line
+    for rec in page_records:
+        page_no = rec["page_no"]
+        overlays = overlays_by_page[page_no]
+        for vl in rec["vlines"]:
             line_text = vl["text"]
             word_spans = vl["word_spans"]
             line_spans: list[dict[str, Any]] = []
@@ -499,10 +786,13 @@ def _annotate_pages_layout(
                                 "top": box[1],
                                 "x1": box[2],
                                 "bottom": box[3],
+                                "rects": [
+                                    {"x0": box[0], "top": box[1], "x1": box[2], "bottom": box[3]}
+                                ],
                                 "severity": "edit",
                                 "category": "weak_verb",
                                 "title": "Upgrade passive opening",
-                                "source_text": body_text.strip(),
+                                "source_text": str(vl.get("_full_body") or body_text.strip()),
                                 "suggestion": (
                                     "Replace with a direct ownership verb (Built, Led, Designed, Reduced) "
                                     "and state the measurable result."
@@ -530,6 +820,9 @@ def _annotate_pages_layout(
                                     "top": box[1],
                                     "x1": box[2],
                                     "bottom": box[3],
+                                    "rects": [
+                                        {"x0": box[0], "top": box[1], "x1": box[2], "bottom": box[3]}
+                                    ],
                                     "severity": "good",
                                     "category": "matched_skill",
                                     "title": f"Matched JD skill: {skill}",
@@ -539,72 +832,57 @@ def _annotate_pages_layout(
                                 }
                             )
 
-        # Pass 2: Unquantified experience/project bullets (including wrapped continuation lines)
-        i = 0
-        while i < len(vlines):
-            vl = vlines[i]
-            if vl["kind"] == "bullet" and vl["section"] in ("experience", "projects"):
-                _b_start, _b_end, first_body = _bullet_body_span(vl["text"], vl["bullet_match"])
-                group = [vl]
-                bullet_body_parts = [first_body.strip()]
-                bullet_x0 = vl["x0"]
-                bullet_size = vl["size"]
+    # Stage C2 (Pass 2): Unquantified experience/project bullets evaluated over full joined text
+    for vl, group, full_body in bullet_groups:
+        if len(full_body) >= 35 and not _METRIC_RE.search(full_body):
+            overlay_counter += 1
+            ov_id = f"ov-{overlay_counter}"
+            by_page: dict[int, list[dict[str, Any]]] = {}
+            for g in group:
+                by_page.setdefault(int(g["page_no"]), []).append(g)
+            for seg_page_no, seg_lines in by_page.items():
+                rects = [
+                    {
+                        "x0": g["x0"],
+                        "top": g["top"],
+                        "x1": g["x1"],
+                        "bottom": g["bottom"],
+                    }
+                    for g in seg_lines
+                ]
+                overlays_by_page[seg_page_no].append(
+                    {
+                        "id": ov_id,
+                        "page_no": seg_page_no,
+                        "line_no": seg_lines[0]["line_no"],
+                        "section": vl["section"],
+                        "x0": round(min(r["x0"] for r in rects), 1),
+                        "top": round(min(r["top"] for r in rects), 1),
+                        "x1": round(max(r["x1"] for r in rects), 1),
+                        "bottom": round(max(r["bottom"] for r in rects), 1),
+                        "rects": rects,
+                        "severity": "edit",
+                        "category": "unquantified_bullet",
+                        "title": "Add measurable impact (Google XYZ)",
+                        "source_text": full_body,
+                        "suggestion": (
+                            "Add a concrete metric (%, $, latency, users, or scale) "
+                            "using Google XYZ format."
+                        ),
+                    }
+                )
 
-                j = i + 1
-                while j < len(vlines):
-                    nxt = vlines[j]
-                    prev = group[-1]
-                    if nxt["kind"] != "text" or nxt["section"] != vl["section"]:
-                        break
-                    prev_h = max(8.0, prev["bottom"] - prev["top"])
-                    v_gap = nxt["top"] - prev["bottom"]
-                    if v_gap < -2.0 or v_gap > max(8.0, prev_h * 0.9):
-                        break
-                    if nxt["x0"] < bullet_x0 - 6.0:
-                        break
-                    if abs(nxt["size"] - bullet_size) > 1.5:
-                        break
-                    group.append(nxt)
-                    bullet_body_parts.append(nxt["text"].strip())
-                    j += 1
-
-                full_body = " ".join(bullet_body_parts)
-                if len(full_body) >= 35 and not _METRIC_RE.search(full_body):
-                    overlay_counter += 1
-                    overlays.append(
-                        {
-                            "id": f"ov-{overlay_counter}",
-                            "page_no": page_no,
-                            "line_no": vl["line_no"],
-                            "section": vl["section"],
-                            "x0": round(min(g["x0"] for g in group), 1),
-                            "top": round(min(g["top"] for g in group), 1),
-                            "x1": round(max(g["x1"] for g in group), 1),
-                            "bottom": round(max(g["bottom"] for g in group), 1),
-                            "severity": "edit",
-                            "category": "unquantified_bullet",
-                            "title": "Add measurable impact (Google XYZ)",
-                            "source_text": full_body,
-                            "suggestion": (
-                                "Add a concrete metric (%, $, latency, users, or scale) "
-                                "using Google XYZ format."
-                            ),
-                        }
-                    )
-                i = j
-            else:
-                i += 1
-
-        annotated_pages.append(
-            {
-                "page_no": page_no,
-                "width": width,
-                "height": height,
-                "words": words,
-                "rules": rules,
-                "overlays": overlays,
-            }
-        )
+    annotated_pages: list[dict[str, Any]] = [
+        {
+            "page_no": rec["page_no"],
+            "width": rec["width"],
+            "height": rec["height"],
+            "words": rec["words"],
+            "rules": rec["rules"],
+            "overlays": overlays_by_page[rec["page_no"]],
+        }
+        for rec in page_records
+    ]
 
     # Attach PDF coordinates to insertion hints
     fallback_line = last_vline or (first_page_vlines[-1] if first_page_vlines else None)
@@ -671,6 +949,7 @@ def build_cv_preview(
     sections_missing: list[str] | None = None,
     max_lines: int = 600,
     pages_layout: list[dict[str, Any]] | None = None,
+    headline_aligned: bool | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic, line-by-line annotated CV preview structure."""
     cap = max(1, int(max_lines))
@@ -689,20 +968,23 @@ def build_cv_preview(
 
     inline_edit_count = 0
     matched_count = 0
+    active_text_bullet: dict[str, Any] | None = None
+    prev_text_entry: dict[str, Any] | None = None
 
     for idx, raw_line in enumerate(visible_lines, start=1):
         line = _normalize_cid_line(raw_line)
         stripped = line.strip()
         if not stripped:
-            lines_out.append(
-                {
-                    "line_no": idx,
-                    "text": line,
-                    "section": current_section,
-                    "kind": "blank",
-                    "highlights": [],
-                }
-            )
+            blank_entry = {
+                "line_no": idx,
+                "text": line,
+                "section": current_section,
+                "kind": "blank",
+                "highlights": [],
+            }
+            lines_out.append(blank_entry)
+            active_text_bullet = None
+            prev_text_entry = blank_entry
             continue
 
         last_non_blank_line_no = idx
@@ -714,18 +996,24 @@ def build_cv_preview(
             current_section = detected_section
             kind = "heading"
             section_heading_lines.setdefault(detected_section, idx)
+            active_text_bullet = None
         elif bullet_match is not None:
             kind = "bullet"
         elif current_section in ("experience", "projects"):
-            if _is_role_or_project_header(line):
+            if _is_text_bullet_continuation(line, active_text_bullet, prev_text_entry):
+                kind = "text"
+            elif _is_role_or_project_header(line):
                 kind = "text"
                 is_role_header = True
+                active_text_bullet = None
             elif _ACTION_VERB_START_RE.match(line):
                 kind = "bullet"
             else:
                 kind = "text"
+                active_text_bullet = None
         else:
             kind = "text"
+            active_text_bullet = None
 
         section_last_line[current_section] = idx
         highlights: list[dict[str, Any]] = []
@@ -773,17 +1061,19 @@ def build_cv_preview(
                         matched_count += 1
 
         highlights.sort(key=lambda h: h["start"])
-        lines_out.append(
-            {
-                "line_no": idx,
-                "text": line,
-                "section": current_section,
-                "kind": kind,
-                "highlights": highlights,
-                "_bullet_match": bullet_match,
-                "_is_role_header": is_role_header,
-            }
-        )
+        line_entry = {
+            "line_no": idx,
+            "text": line,
+            "section": current_section,
+            "kind": kind,
+            "highlights": highlights,
+            "_bullet_match": bullet_match,
+            "_is_role_header": is_role_header,
+        }
+        lines_out.append(line_entry)
+        if kind == "bullet" and current_section in ("experience", "projects"):
+            active_text_bullet = line_entry
+        prev_text_entry = line_entry
 
     # 3. Unquantified experience/project bullet blocks (including wrapped continuations)
     i = 0
@@ -882,10 +1172,14 @@ def build_cv_preview(
         )
 
     # Hint 1: Target role title gap in header/summary (first 15 lines)
-    clean_title = _WS_RE.sub(" ", (target_title or "").strip())
+    clean_title = _clean_target_title(target_title)
     if clean_title:
-        top_text = _WS_RE.sub(" ", " ".join(visible_lines[:15])).lower()
-        if clean_title.lower() not in top_text:
+        is_aligned = (
+            headline_aligned
+            if headline_aligned is not None
+            else _is_headline_aligned(clean_title, visible_lines)
+        )
+        if not is_aligned:
             if "summary" in section_heading_lines:
                 t_line = section_heading_lines["summary"]
                 t_sec = "summary"
@@ -958,18 +1252,20 @@ def build_cv_preview(
         annotated_pages = _annotate_pages_layout(pages_layout, skill_patterns, insertion_hints)
 
     if annotated_pages:
-        pdf_edit_count = sum(
-            1
+        pdf_edit_ids = {
+            str(ov.get("id") or f"{page.get('page_no')}:{idx_ov}")
             for page in annotated_pages
-            for ov in page.get("overlays") or []
+            for idx_ov, ov in enumerate(page.get("overlays") or [])
             if ov.get("severity") in ("edit", "warn")
-        )
-        pdf_matched_count = sum(
-            1
+        }
+        pdf_matched_ids = {
+            str(ov.get("id") or f"{page.get('page_no')}:{idx_ov}")
             for page in annotated_pages
-            for ov in page.get("overlays") or []
+            for idx_ov, ov in enumerate(page.get("overlays") or [])
             if ov.get("severity") == "good"
-        )
+        }
+        pdf_edit_count = len(pdf_edit_ids)
+        pdf_matched_count = len(pdf_matched_ids)
         edit_count = pdf_edit_count + len(insertion_hints)
         final_matched_count = pdf_matched_count
     else:

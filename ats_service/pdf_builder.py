@@ -774,7 +774,20 @@ def render_ats_pdf_bytes(
         first_section = False
 
     # Skills
-    if ast.skills:
+    valid_skill_groups = [g for g in ast.skill_groups if g.category and g.items]
+    if valid_skill_groups:
+        pdf.render_section_heading("Skills", is_first_section=first_section)
+        for idx, group in enumerate(valid_skill_groups):
+            with pdf.unbreakable():
+                pdf.set_x(pdf.l_margin)
+                pdf.set_font(pdf.font_family_name, "B", density.body_pt)
+                pdf.set_text_color(*_TEXT_PRIMARY_RGB)
+                pdf.write(density.line_h, pdf.txt(f"{group.category}: "))
+                pdf.set_font(pdf.font_family_name, "", density.body_pt)
+                pdf.write(density.line_h, pdf.txt(", ".join(group.items)))
+                pdf.ln(density.line_h + (0.8 if idx < len(valid_skill_groups) - 1 else 0.0))
+        first_section = False
+    elif ast.skills:
         skills_text = ", ".join(ast.skills)
         sec_h = pdf.estimate_section_heading_height(is_first_section=first_section)
         pdf.set_font(pdf.font_family_name, "", density.body_pt)

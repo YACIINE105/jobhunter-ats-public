@@ -3,6 +3,8 @@
   "use strict";
 
   const BUILD_ENDPOINT = "/api/v1/pdf/build";
+  const ROLE_ENDPOINT = "/api/v1/studio/role";
+  const SKILLS_PLACE_ENDPOINT = "/api/v1/studio/skills/place";
   const DOWNLOAD_FILENAME = "ats-optimized-cv.pdf";
   const MAX_SUMMARY_CHARS = 3000;
   const MAX_SKILLS = 80;
@@ -75,13 +77,23 @@
       ? baseAst.unclassified_blocks
       : [];
 
+    const rawHeader = baseAst.header && typeof baseAst.header === "object" ? baseAst.header : {};
     const session = {
+      headline: String(rawHeader.headline || ""),
+      suggestedRole: typeof checkData.jd_title === "string" ? checkData.jd_title.trim() : "",
+      suggestedHeadline:
+        typeof checkData.headline_alignment?.suggested_headline === "string"
+          ? checkData.headline_alignment.suggested_headline.trim()
+          : "",
+      headlineAligned: Boolean(checkData.headline_alignment?.aligned),
       safeFixEnabled: new Map(),
       metricEdits: new Map(),
       metricOriginals: new Map(),
       metricPromptsById: new Map(),
       skippedPrompts: new Set(),
       selectedSkills: new Set(),
+      skillPlacements: new Map(),
+      skillPlacementSource: "",
       rescueDecisions: new Map(),
       density: "standard",
       pageSize: "A4",
@@ -358,6 +370,16 @@
       projects,
       skills: Array.isArray(src.skills)
         ? src.skills.map((s) => String(s || "").trim()).filter(Boolean)
+        : [],
+      skill_groups: Array.isArray(src.skill_groups)
+        ? src.skill_groups
+            .map((g) => ({
+              category: String(g?.category || "").trim(),
+              items: Array.isArray(g?.items)
+                ? g.items.map((it) => String(it || "").trim()).filter(Boolean)
+                : [],
+            }))
+            .filter((g) => g.category && g.items.length > 0)
         : [],
       education,
       certifications: Array.isArray(src.certifications)
@@ -732,6 +754,146 @@
       body.appendChild(rescueDetails);
     }
 
+    const getJdText = () => {
+      let jdText = typeof checkData?.jd_text === "string" ? checkData.jd_text.trim() : "";
+      if (!jdText) {
+        const fullJdEl = document.getElementById("full-jd-text");
+        const jdOnlyEl = document.getElementById("jd-only-text");
+        jdText =
+          (fullJdEl && typeof fullJdEl.value === "string" ? fullJdEl.value.trim() : "") ||
+          (jdOnlyEl && typeof jdOnlyEl.value === "string" ? jdOnlyEl.value.trim() : "");
+      }
+      return jdText;
+    };
+
+    // 2.5 Headline / Target Role Alignment Card (above Safe Fixes)
+    const headlineSection = el("section", "ats-studio-section ats-studio-headline-card");
+    const headlineHead = el("div", "ats-studio-section-head");
+    headlineHead.appendChild(el("h3", "ats-studio-section-title", "Target Role & Headline"));
+    headlineHead.appendChild(
+      el(
+        "p",
+        "ats-studio-section-desc",
+        "Keep your CV headline aligned with the target role for stronger recruiter and ATS relevance."
+      )
+    );
+    headlineSection.appendChild(headlineHead);
+
+    const headlineField = el("div", "ats-studio-headline-field");
+    const headlineLbl = el("label", "ats-studio-field-label", "CV Headline");
+    headlineLbl.setAttribute("for", "ats-studio-headline-input");
+    const headlineInput = el("input", "ats-studio-input");
+    headlineInput.type = "text";
+    headlineInput.id = "ats-studio-headline-input";
+    headlineInput.maxLength = 160;
+    headlineInput.placeholder = "e.g. Senior Backend Engineer";
+    headlineInput.value = state.headline;
+    headlineInput.addEventListener("input", () => {
+      state.headline = headlineInput.value;
+      invalidateBuildCache();
+    });
+    headlineField.appendChild(headlineLbl);
+    headlineField.appendChild(headlineInput);
+    headlineSection.appendChild(headlineField);
+
+    const cleanRole = state.suggestedRole || (typeof checkData?.jd_title === "string" ? checkData.jd_title.trim() : "");
+    const showAlignAction = Boolean(cleanRole && !state.headlineAligned);
+    const showFreeAiRole = Boolean(checkData && checkData.freeai_enabled);
+
+    if (showAlignAction || showFreeAiRole) {
+      const roleRow = el("div", "ats-studio-role-row");
+      const rolePill = el("span", "ats-studio-role-pill", cleanRole ? "Target role: " + cleanRole : "");
+      rolePill.hidden = !cleanRole;
+      roleRow.appendChild(rolePill);
+
+      const roleActions = el("div", "ats-studio-role-actions");
+      let alignBtn = null;
+      if (showAlignAction) {
+        alignBtn = el("button", "ats-studio-role-btn", "Align Headline");
+        alignBtn.type = "button";
+        alignBtn.addEventListener("click", () => {
+          const targetVal = state.suggestedHeadline || state.suggestedRole || cleanRole;
+          if (!targetVal) return;
+          headlineInput.value = targetVal;
+          state.headline = targetVal;
+          state.headlineAligned = true;
+          invalidateBuildCache();
+          headlineInput.focus();
+        });
+        roleActions.appendChild(alignBtn);
+      }
+
+      const roleStatus = el("span", "ats-studio-role-status");
+      roleStatus.setAttribute("aria-live", "polite");
+      roleStatus.hidden = true;
+
+      if (showFreeAiRole) {
+        const suggestBtn = el("button", "ats-studio-role-btn ats-studio-role-btn--ai", "Suggest with FreeAI");
+        suggestBtn.type = "button";
+        suggestBtn.addEventListener("click", async () => {
+          const jdText = getJdText();
+          if (!jdText) {
+            roleStatus.textContent = "Add a job description first to suggest a role.";
+            roleStatus.hidden = false;
+            return;
+          }
+          suggestBtn.disabled = true;
+          suggestBtn.textContent = "Suggesting...";
+          roleStatus.textContent = "";
+          roleStatus.hidden = true;
+          try {
+            const resp = await fetch(ROLE_ENDPOINT, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                jd_text: jdText,
+                cv_headline: state.headline,
+              }),
+            });
+            if (!resp.ok) {
+              roleStatus.textContent = "Could not fetch FreeAI suggestion — edit headline directly.";
+              roleStatus.hidden = false;
+              return;
+            }
+            const data = await resp.json().catch(() => null);
+            const nextRole = data && typeof data.role === "string" ? data.role.trim() : "";
+            const nextHeadline =
+              (data && typeof data.suggested_headline === "string" ? data.suggested_headline.trim() : "") ||
+              nextRole;
+            if (nextRole) {
+              state.suggestedRole = nextRole;
+              rolePill.textContent = "Target role: " + nextRole;
+              rolePill.hidden = false;
+            }
+            if (nextHeadline) {
+              state.suggestedHeadline = nextHeadline;
+              headlineInput.value = nextHeadline;
+              state.headline = nextHeadline;
+              invalidateBuildCache();
+              roleStatus.textContent =
+                data && data.source === "freeai" ? "Suggested with FreeAI" : "Suggested locally";
+              roleStatus.hidden = false;
+            } else {
+              roleStatus.textContent = "No clearer title found — edit headline directly.";
+              roleStatus.hidden = false;
+            }
+          } catch (_err) {
+            roleStatus.textContent = "Network issue — edit headline directly above.";
+            roleStatus.hidden = false;
+          } finally {
+            suggestBtn.disabled = false;
+            suggestBtn.textContent = "Suggest with FreeAI";
+          }
+        });
+        roleActions.appendChild(suggestBtn);
+      }
+
+      roleRow.appendChild(roleActions);
+      headlineSection.appendChild(roleRow);
+      headlineSection.appendChild(roleStatus);
+    }
+    body.appendChild(headlineSection);
+
     // 3. 1-Click Safe Auto-Fixes
     const fixesSection = el("section", "ats-studio-section");
     const fixesHead = el("div", "ats-studio-section-head ats-studio-section-head--row");
@@ -885,7 +1047,134 @@
         el("p", "ats-studio-empty", "No missing job-description skills to add.")
       );
     } else {
+      const existingGroupNames = Array.isArray(baseAst.skill_groups)
+        ? baseAst.skill_groups
+            .map((g) => String(g?.category || "").trim())
+            .filter(Boolean)
+        : [];
+      const existingGroupSet = new Set(existingGroupNames.map((n) => n.toLowerCase()));
+
       const chipWrap = el("div", "ats-studio-skill-chips");
+      const placeRow = el("div", "ats-studio-skill-place-row");
+      const placeBtn = el("button", "ats-studio-place-skills-btn", "Place in Right Categories");
+      placeBtn.type = "button";
+      placeBtn.disabled = state.selectedSkills.size === 0;
+      const placeStatus = el("span", "ats-studio-skill-place-status");
+      placeStatus.setAttribute("aria-live", "polite");
+      placeStatus.hidden = true;
+      placeRow.appendChild(placeBtn);
+      placeRow.appendChild(placeStatus);
+
+      const placementsBox = el("div", "ats-studio-skill-placements");
+      placementsBox.hidden = true;
+
+      const renderSkillPlacements = () => {
+        clearNode(placementsBox);
+        const activePlaced = [];
+        for (const sk of state.selectedSkills) {
+          const p = state.skillPlacements.get(sk);
+          if (p) activePlaced.push(p);
+        }
+        if (activePlaced.length === 0) {
+          placementsBox.hidden = true;
+          return;
+        }
+        placementsBox.hidden = false;
+        const headText =
+          state.skillPlacementSource === "freeai"
+            ? "Category placements (FreeAI — adjust if needed)"
+            : "Category placements (adjust if needed)";
+        placementsBox.appendChild(el("p", "ats-studio-skill-placements-title", headText));
+
+        const list = el("div", "ats-studio-skill-placement-list");
+        for (const placement of activePlaced) {
+          const row = el("div", "ats-studio-skill-placement-row");
+          const formatLabel = (cat, isNew) =>
+            placement.skill + " → " + cat + (isNew ? " (New)" : "");
+          const labelEl = el(
+            "span",
+            "ats-studio-skill-placement-label",
+            formatLabel(placement.category, placement.is_new_category)
+          );
+
+          const controls = el("div", "ats-studio-skill-placement-controls");
+          const sel = el("select", "ats-studio-select ats-studio-skill-cat-select");
+          sel.setAttribute("aria-label", "Category for " + placement.skill);
+
+          const optCategories = [];
+          const seenCats = new Set();
+          for (const gName of existingGroupNames) {
+            const low = gName.toLowerCase();
+            if (!seenCats.has(low)) {
+              seenCats.add(low);
+              optCategories.push({ name: gName, isNew: false });
+            }
+          }
+          if (placement.category && !seenCats.has(placement.category.toLowerCase())) {
+            seenCats.add(placement.category.toLowerCase());
+            optCategories.push({ name: placement.category, isNew: true });
+          }
+          if (!seenCats.has("additional skills")) {
+            seenCats.add("additional skills");
+            optCategories.push({ name: "Additional Skills", isNew: !existingGroupSet.has("additional skills") });
+          }
+
+          for (const optCat of optCategories) {
+            const o = el("option", "", optCat.name + (optCat.isNew ? " (New)" : ""));
+            o.value = optCat.name;
+            if (optCat.name.toLowerCase() === placement.category.toLowerCase()) {
+              o.selected = true;
+            }
+            sel.appendChild(o);
+          }
+          const customOpt = el("option", "", "Custom category...");
+          customOpt.value = "__custom__";
+          sel.appendChild(customOpt);
+
+          const customInput = el("input", "ats-studio-input ats-studio-skill-cat-input");
+          customInput.type = "text";
+          customInput.maxLength = 32;
+          customInput.placeholder = "New category name";
+          customInput.setAttribute("aria-label", "Custom category for " + placement.skill);
+          customInput.hidden = true;
+
+          sel.addEventListener("change", () => {
+            if (sel.value === "__custom__") {
+              customInput.hidden = false;
+              customInput.value = placement.category;
+              customInput.focus();
+              return;
+            }
+            customInput.hidden = true;
+            const chosen = sel.value.trim() || "Additional Skills";
+            const isNew = !existingGroupSet.has(chosen.toLowerCase());
+            placement.category = chosen;
+            placement.is_new_category = isNew;
+            state.skillPlacements.set(placement.skill, placement);
+            labelEl.textContent = formatLabel(chosen, isNew);
+            invalidateBuildCache();
+          });
+
+          customInput.addEventListener("input", () => {
+            const typed = customInput.value.trim();
+            if (!typed) return;
+            const isNew = !existingGroupSet.has(typed.toLowerCase());
+            placement.category = typed;
+            placement.is_new_category = isNew;
+            state.skillPlacements.set(placement.skill, placement);
+            labelEl.textContent = formatLabel(typed, isNew);
+            invalidateBuildCache();
+          });
+
+          controls.appendChild(sel);
+          controls.appendChild(customInput);
+          row.appendChild(labelEl);
+          row.appendChild(controls);
+          list.appendChild(row);
+        }
+        placementsBox.appendChild(list);
+      };
+
       for (const skill of optInSkills) {
         const isSelected = state.selectedSkills.has(skill);
         const chip = el(
@@ -898,6 +1187,7 @@
         chip.addEventListener("click", () => {
           if (state.selectedSkills.has(skill)) {
             state.selectedSkills.delete(skill);
+            state.skillPlacements.delete(skill);
             chip.classList.remove("is-selected");
             chip.setAttribute("aria-pressed", "false");
             chip.textContent = "+ " + skill;
@@ -907,11 +1197,87 @@
             chip.setAttribute("aria-pressed", "true");
             chip.textContent = "✓ " + skill;
           }
+          placeBtn.disabled = state.selectedSkills.size === 0;
+          renderSkillPlacements();
           invalidateBuildCache();
         });
         chipWrap.appendChild(chip);
       }
+
+      placeBtn.addEventListener("click", async () => {
+        const chosenSkills = Array.from(state.selectedSkills);
+        if (chosenSkills.length === 0) return;
+        placeBtn.disabled = true;
+        placeBtn.textContent = "Placing skills...";
+        placeStatus.textContent = "";
+        placeStatus.hidden = true;
+
+        const applyFallbackPlacements = () => {
+          const fallbackCat = existingGroupNames[0] || "Additional Skills";
+          const isNew = !existingGroupSet.has(fallbackCat.toLowerCase());
+          for (const sk of chosenSkills) {
+            if (!state.skillPlacements.has(sk)) {
+              state.skillPlacements.set(sk, {
+                skill: sk,
+                category: fallbackCat,
+                is_new_category: isNew,
+              });
+            }
+          }
+          state.skillPlacementSource = "deterministic";
+          renderSkillPlacements();
+          invalidateBuildCache();
+        };
+
+        try {
+          const resp = await fetch(SKILLS_PLACE_ENDPOINT, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              skills: chosenSkills,
+              existing_groups: Array.isArray(baseAst.skill_groups) ? baseAst.skill_groups : [],
+            }),
+          });
+          if (!resp.ok) {
+            applyFallbackPlacements();
+            placeStatus.textContent = "Placed with default categories — adjust below if needed.";
+            placeStatus.hidden = false;
+            return;
+          }
+          const data = await resp.json().catch(() => null);
+          const placements = data && Array.isArray(data.placements) ? data.placements : [];
+          if (placements.length === 0) {
+            applyFallbackPlacements();
+            return;
+          }
+          for (const p of placements) {
+            if (!p || typeof p.skill !== "string" || typeof p.category !== "string") continue;
+            const sk = p.skill.trim();
+            const cat = p.category.trim();
+            if (!sk || !cat) continue;
+            state.skillPlacements.set(sk, {
+              skill: sk,
+              category: cat,
+              is_new_category: Boolean(p.is_new_category),
+            });
+          }
+          state.skillPlacementSource = typeof data.source === "string" ? data.source : "";
+          renderSkillPlacements();
+          invalidateBuildCache();
+        } catch (_err) {
+          applyFallbackPlacements();
+          placeStatus.textContent = "Placed locally — adjust categories below if needed.";
+          placeStatus.hidden = false;
+        } finally {
+          placeBtn.disabled = state.selectedSkills.size === 0;
+          placeBtn.textContent = "Place in Right Categories";
+        }
+      });
+
       skillsSection.appendChild(chipWrap);
+      skillsSection.appendChild(placeRow);
+      skillsSection.appendChild(placementsBox);
+      renderSkillPlacements();
     }
     body.appendChild(skillsSection);
 
@@ -1036,6 +1402,7 @@
 
     function assembleRequestPayload() {
       const ast = sanitizeAstForBuild(baseAst);
+      ast.header.headline = String(state.headline || "").trim();
 
       // Apply checked weak_verb safe fixes first
       for (const fix of safeFixes) {
@@ -1056,13 +1423,37 @@
         }
       }
 
-      // Append opt-in skills ONLY to ast.skills
+      // Append opt-in skills to flat ast.skills and categorized ast.skill_groups
       const seenSkills = new Set(ast.skills.map((s) => s.toLowerCase()));
+      const groupsByLow = new Map();
+      for (const grp of ast.skill_groups) {
+        groupsByLow.set(grp.category.toLowerCase(), grp);
+      }
       for (const skill of state.selectedSkills) {
         const key = skill.toLowerCase();
         if (!seenSkills.has(key) && ast.skills.length < MAX_SKILLS) {
           seenSkills.add(key);
           ast.skills.push(skill);
+        }
+        const placement = state.skillPlacements.get(skill);
+        const targetCat =
+          placement && typeof placement.category === "string" && placement.category.trim()
+            ? placement.category.trim()
+            : ast.skill_groups.length > 0
+              ? "Additional Skills"
+              : "";
+        if (targetCat) {
+          const catLow = targetCat.toLowerCase();
+          let grp = groupsByLow.get(catLow);
+          if (!grp) {
+            grp = { category: targetCat, items: [] };
+            ast.skill_groups.push(grp);
+            groupsByLow.set(catLow, grp);
+          }
+          const existsInGrp = grp.items.some((it) => it.toLowerCase() === key);
+          if (!existsInGrp) {
+            grp.items.push(skill);
+          }
         }
       }
 

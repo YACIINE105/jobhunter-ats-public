@@ -556,6 +556,9 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
       const rawSev = ov?.severity;
       const severity =
         rawSev === "edit" || rawSev === "warn" || rawSev === "good" ? rawSev : "edit";
+      const rawRects = Array.isArray(ov?.rects)
+        ? ov.rects.filter((r) => r && typeof r === "object")
+        : [];
       return {
         ov,
         id: ov?.id ? String(ov.id) : `ov-${pageNo}-${ovIdx}`,
@@ -564,50 +567,109 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
         x1: Number(ov?.x1) || 0,
         top: Number(ov?.top) || 0,
         bottom: Number(ov?.bottom) || 0,
+        rects: rawRects,
         title: ov?.title || ov?.label || "",
         suggestion: ov?.suggestion || ov?.reason || "",
       };
     });
 
     for (const item of normalizedOverlays) {
-      const rect = svgEl("rect", {
-        class: `ats-svg-hl ats-svg-hl--${item.severity}`,
-        x: item.x0 - 1.5,
-        y: item.top - 1,
-        width: Math.max(4, item.x1 - item.x0 + 3),
-        height: Math.max(6, item.bottom - item.top + 2),
-        rx: 2,
-        tabindex: 0,
-        role: "button",
-      });
-      rect.dataset.itemId = item.id;
-      rect.dataset.severity = item.severity;
-
       const tip = [item.title, item.suggestion].filter(Boolean).join(" — ");
-      if (tip) {
-        rect.appendChild(svgEl("title", {}, tip));
+      const hasMultiRects = Array.isArray(item.rects) && item.rects.length > 0;
+
+      if (hasMultiRects) {
+        const group = svgEl("g", {
+          class: `ats-svg-hl-group ats-svg-hl-group--${item.severity}`,
+          "data-item-id": item.id,
+          tabindex: 0,
+          role: "button",
+        });
+        group.dataset.itemId = item.id;
+        group.dataset.severity = item.severity;
+        if (tip) {
+          group.appendChild(svgEl("title", {}, tip));
+        }
+
+        const childRects = [];
+        for (const r of item.rects) {
+          const rx0 = Number(r?.x0) || 0;
+          const rx1 = Number(r?.x1) || 0;
+          const rtop = Number(r?.top) || 0;
+          const rbottom = Number(r?.bottom) || 0;
+          const rect = svgEl("rect", {
+            class: `ats-svg-hl ats-svg-hl--${item.severity}`,
+            x: rx0 - 1.5,
+            y: rtop - 1,
+            width: Math.max(4, rx1 - rx0 + 3),
+            height: Math.max(6, rbottom - rtop + 2),
+            rx: 2,
+          });
+          rect.dataset.itemId = item.id;
+          rect.dataset.severity = item.severity;
+          group.appendChild(rect);
+          registerTarget(item.id, rect);
+          childRects.push(rect);
+        }
+
+        const handleActivate = () => {
+          if (
+            group.classList.contains("ats-svg-hl--muted") ||
+            group.getAttribute("aria-disabled") === "true"
+          ) {
+            return;
+          }
+          triggerActivate(item.id);
+        };
+        group.addEventListener("click", handleActivate);
+        group.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleActivate();
+          }
+        });
+
+        svg.appendChild(group);
+        registerTarget(item.id, group);
+        hlRects.push({ node: group, childRects, severity: item.severity });
+      } else {
+        const rect = svgEl("rect", {
+          class: `ats-svg-hl ats-svg-hl--${item.severity}`,
+          x: item.x0 - 1.5,
+          y: item.top - 1,
+          width: Math.max(4, item.x1 - item.x0 + 3),
+          height: Math.max(6, item.bottom - item.top + 2),
+          rx: 2,
+          tabindex: 0,
+          role: "button",
+        });
+        rect.dataset.itemId = item.id;
+        rect.dataset.severity = item.severity;
+
+        if (tip) {
+          rect.appendChild(svgEl("title", {}, tip));
+        }
+
+        const handleActivate = () => {
+          if (
+            rect.classList.contains("ats-svg-hl--muted") ||
+            rect.getAttribute("aria-disabled") === "true"
+          ) {
+            return;
+          }
+          triggerActivate(item.id);
+        };
+        rect.addEventListener("click", handleActivate);
+        rect.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleActivate();
+          }
+        });
+
+        svg.appendChild(rect);
+        registerTarget(item.id, rect);
+        hlRects.push({ node: rect, childRects: [], severity: item.severity });
       }
-
-      const handleActivate = () => {
-        if (
-          rect.classList.contains("ats-svg-hl--muted") ||
-          rect.getAttribute("aria-disabled") === "true"
-        ) {
-          return;
-        }
-        triggerActivate(item.id);
-      };
-      rect.addEventListener("click", handleActivate);
-      rect.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          handleActivate();
-        }
-      });
-
-      svg.appendChild(rect);
-      registerTarget(item.id, rect);
-      hlRects.push(rect);
     }
 
     // 4. Original CV words
@@ -759,18 +821,22 @@ function renderPdfPagesView(preview, { railNoteMap, onActivate, pinNumById } = {
   });
 
   const applyFilter = (mode) => {
-    for (const rect of hlRects) {
-      const isGood = rect.dataset.severity === "good";
+    for (const entry of hlRects) {
+      const node = entry.node;
+      const isGood = entry.severity === "good";
       const mute = (mode === "edit" && isGood) || (mode === "good" && !isGood);
-      rect.classList.toggle("ats-svg-hl--muted", mute);
+      node.classList.toggle("ats-svg-hl--muted", mute);
+      for (const child of entry.childRects) {
+        child.classList.toggle("ats-svg-hl--muted", mute);
+      }
       if (mute) {
-        rect.tabIndex = -1;
-        rect.setAttribute("tabindex", "-1");
-        rect.setAttribute("aria-disabled", "true");
+        node.tabIndex = -1;
+        node.setAttribute("tabindex", "-1");
+        node.setAttribute("aria-disabled", "true");
       } else {
-        rect.tabIndex = 0;
-        rect.setAttribute("tabindex", "0");
-        rect.removeAttribute("aria-disabled");
+        node.tabIndex = 0;
+        node.setAttribute("tabindex", "0");
+        node.removeAttribute("aria-disabled");
       }
     }
 
@@ -1250,7 +1316,7 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
       node.classList.remove("is-active");
     }
     for (const stale of card.querySelectorAll(
-      ".ats-cvp-note.is-active, .ats-svg-hl.is-active, .ats-svg-insert-pill.is-active, .ats-cvp-matched-chip.is-active"
+      ".ats-cvp-note.is-active, .ats-svg-hl.is-active, .ats-svg-hl-group.is-active, .ats-svg-insert-pill.is-active, .ats-cvp-matched-chip.is-active"
     )) {
       stale.classList.remove("is-active");
     }
@@ -1864,9 +1930,15 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         xyzBox.appendChild(row);
       }
 
+      const xyzFooter = el("div", "ats-inline-xyz-footer");
       const formatXyzBtn = el("button", "ats-inline-xyz-format-btn", "Format XYZ Draft");
       formatXyzBtn.type = "button";
-      xyzBox.appendChild(formatXyzBtn);
+      const xyzStatusBadge = el("span", "ats-inline-xyz-badge");
+      xyzStatusBadge.setAttribute("aria-live", "polite");
+      xyzStatusBadge.hidden = true;
+      xyzFooter.appendChild(formatXyzBtn);
+      xyzFooter.appendChild(xyzStatusBadge);
+      xyzBox.appendChild(xyzFooter);
       editorPanel.appendChild(xyzBox);
 
       xyzToggleBtn.addEventListener("click", () => {
@@ -1932,77 +2004,149 @@ function createCvPreviewCard(preview, modeLabel = "full", checkData = null) {
         });
       }
 
-      formatXyzBtn.addEventListener("click", () => {
+      const setXyzStatusBadge = (text, variant) => {
+        xyzStatusBadge.className = "ats-inline-xyz-badge" + (variant ? " ats-inline-xyz-badge--" + variant : "");
+        xyzStatusBadge.textContent = text || "";
+        xyzStatusBadge.hidden = !text;
+      };
+
+      let xyzRequestSeq = 0;
+      formatXyzBtn.addEventListener("click", async () => {
         clearAllXyzErrors();
+        setXyzStatusBadge("", "");
         const payload = {
           x: xyzInputs.x.value,
           y: xyzInputs.y.value,
           z: xyzInputs.z.value,
         };
         const studio = window.AtsFixStudio;
+        let localDraft = "";
+
         if (studio && typeof studio.formatXyzBulletDetailed === "function") {
           const res = studio.formatXyzBulletDetailed(payload) || {};
-          const formatted = typeof res.text === "string" ? res.text : typeof res.bullet === "string" ? res.bullet : "";
-          if (formatted) {
-            textarea.value = formatted;
-            clearDirtyWarnings();
-            validateDraft();
-            textarea.focus();
+          const formatted =
+            typeof res.text === "string" ? res.text : typeof res.bullet === "string" ? res.bullet : "";
+          if (!formatted) {
+            let firstBad = null;
+            const fieldErrs = res.fieldErrors || res.errors;
+            if (fieldErrs && typeof fieldErrs === "object") {
+              for (const fk of ["x", "y", "z"]) {
+                if (fieldErrs[fk]) {
+                  setXyzFieldError(fk, String(fieldErrs[fk]));
+                  if (!firstBad) firstBad = fk;
+                }
+              }
+            } else {
+              const fk = res.field && xyzInputs[res.field] ? res.field : "x";
+              setXyzFieldError(fk, String(res.error || "Complete the achievement field without placeholders."));
+              firstBad = fk;
+            }
+            if (firstBad && xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
+              xyzInputs[firstBad].focus();
+            }
             return;
           }
+          localDraft = formatted;
+        } else {
           let firstBad = null;
-          const fieldErrs = res.fieldErrors || res.errors;
-          if (fieldErrs && typeof fieldErrs === "object") {
-            for (const fk of ["x", "y", "z"]) {
-              if (fieldErrs[fk]) {
-                setXyzFieldError(fk, String(fieldErrs[fk]));
-                if (!firstBad) firstBad = fk;
-              }
+          for (const fk of ["x", "y", "z"]) {
+            if (INLINE_PLACEHOLDER_RE.test(payload[fk])) {
+              setXyzFieldError(fk, "Placeholder token detected. Enter a real value or remove it.");
+              if (!firstBad) firstBad = fk;
+            }
+          }
+          if (!payload.x.trim()) {
+            setXyzFieldError("x", "Describe what you achieved (X) before formatting.");
+            if (!firstBad) firstBad = "x";
+          }
+          if (firstBad) {
+            if (xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
+              xyzInputs[firstBad].focus();
+            }
+            return;
+          }
+
+          if (studio && typeof studio.formatXyzBullet === "function") {
+            const formatted = studio.formatXyzBullet(payload);
+            if (!formatted) {
+              setXyzFieldError("x", "Enter a concrete achievement without placeholder tokens.");
+              if (typeof xyzInputs.x.focus === "function") xyzInputs.x.focus();
+              return;
+            }
+            localDraft = formatted;
+          } else {
+            setXyzFieldError("x", "XYZ formatter is unavailable. Edit the replacement bullet directly.");
+            return;
+          }
+        }
+
+        textarea.value = localDraft;
+        clearDirtyWarnings();
+        validateDraft();
+
+        if (!checkData || !checkData.freeai_enabled || typeof fetch !== "function") {
+          setXyzStatusBadge("Formatted locally", "local");
+          textarea.focus();
+          return;
+        }
+
+        const seq = ++xyzRequestSeq;
+        const sourceBullet =
+          (draftTargetId ? resolveOriginalText(draftTargetId) : "") || currentCandidateBaseValue || localDraft;
+        formatXyzBtn.disabled = true;
+        formatXyzBtn.textContent = "Formatting with FreeAI...";
+        setXyzStatusBadge("Formatting with FreeAI...", "pending");
+
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+
+        try {
+          const fetchOpts = {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              source_bullet: sourceBullet,
+              x: payload.x,
+              y: payload.y,
+              z: payload.z,
+            }),
+          };
+          if (controller) fetchOpts.signal = controller.signal;
+
+          const resp = await fetch("/api/v1/studio/xyz", fetchOpts);
+          if (seq !== xyzRequestSeq) return;
+          if (resp.ok) {
+            const data = await resp.json().catch(() => null);
+            const aiBullet = data && typeof data.bullet === "string" ? data.bullet.trim() : "";
+            if (aiBullet && !INLINE_PLACEHOLDER_RE.test(aiBullet)) {
+              textarea.value = aiBullet;
+              const isAi = data.source === "freeai";
+              setXyzStatusBadge(
+                isAi ? "Formatted with FreeAI (verified)" : "Formatted locally",
+                isAi ? "freeai" : "local"
+              );
+            } else {
+              textarea.value = localDraft;
+              setXyzStatusBadge("Formatted locally", "local");
             }
           } else {
-            const fk = res.field && xyzInputs[res.field] ? res.field : "x";
-            setXyzFieldError(fk, String(res.error || "Complete the achievement field without placeholders."));
-            firstBad = fk;
+            textarea.value = localDraft;
+            setXyzStatusBadge("Formatted locally", "local");
           }
-          if (firstBad && xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
-            xyzInputs[firstBad].focus();
-          }
-          return;
-        }
-
-        let firstBad = null;
-        for (const fk of ["x", "y", "z"]) {
-          if (INLINE_PLACEHOLDER_RE.test(payload[fk])) {
-            setXyzFieldError(fk, "Placeholder token detected. Enter a real value or remove it.");
-            if (!firstBad) firstBad = fk;
-          }
-        }
-        if (!payload.x.trim()) {
-          setXyzFieldError("x", "Describe what you achieved (X) before formatting.");
-          if (!firstBad) firstBad = "x";
-        }
-        if (firstBad) {
-          if (xyzInputs[firstBad] && typeof xyzInputs[firstBad].focus === "function") {
-            xyzInputs[firstBad].focus();
-          }
-          return;
-        }
-
-        if (studio && typeof studio.formatXyzBullet === "function") {
-          const formatted = studio.formatXyzBullet(payload);
-          if (formatted) {
-            textarea.value = formatted;
+        } catch (_err) {
+          if (seq !== xyzRequestSeq) return;
+          textarea.value = localDraft;
+          setXyzStatusBadge("Formatted locally", "local");
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+          if (seq === xyzRequestSeq) {
+            formatXyzBtn.disabled = false;
+            formatXyzBtn.textContent = "Format XYZ Draft";
             clearDirtyWarnings();
             validateDraft();
             textarea.focus();
-            return;
           }
-          setXyzFieldError("x", "Enter a concrete achievement without placeholder tokens.");
-          if (typeof xyzInputs.x.focus === "function") xyzInputs.x.focus();
-          return;
         }
-
-        setXyzFieldError("x", "XYZ formatter is unavailable. Edit the replacement bullet directly.");
       });
 
       applyBtn.addEventListener("click", () => {

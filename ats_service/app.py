@@ -20,7 +20,7 @@ from typing import Annotated, Any
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from cv_tailor import ats_score
 from cv_tailor.ats.profiles import load_profiles
@@ -32,6 +32,13 @@ from cv_tailor.textnorm import find_term, load_synonyms, normalize
 from cv_tailor.xyz import fallback_extract_cv
 from ats_service.cv_ast import MAX_PAYLOAD_BYTES, BuildPdfRequest, extract_cv_ast
 from ats_service.cv_preview import bind_preview_metric_prompts, build_cv_preview
+from ats_service.freeai_client import (
+    clean_target_role,
+    format_xyz_with_freeai,
+    is_freeai_enabled,
+    place_skills_with_freeai,
+    refine_target_role_with_freeai,
+)
 from ats_service.pdf_builder import PdfBuildError, build_and_verify_pdf_sandboxed
 from jh_core.file_sandbox import MAX_UPLOAD_BYTES, SandboxRejectionError, parse_cv_sandboxed
 from jh_core.jobreality import detect_legitimacy_red_flags
@@ -162,6 +169,11 @@ _RATE_LIMITER = SlidingWindowRateLimiter(
 _PDF_EXPORT_RATE_LIMITER = SlidingWindowRateLimiter(
     per_minute=_env_int("ATS_PDF_RATE_LIMIT_PER_MIN", 5),
     per_hour=_env_int("ATS_PDF_RATE_LIMIT_PER_HOUR", 25),
+    max_ips=MAX_RATE_LIMIT_IPS,
+)
+_AI_RATE_LIMITER = SlidingWindowRateLimiter(
+    per_minute=_env_int("ATS_AI_RATE_LIMIT_PER_MIN", 8),
+    per_hour=_env_int("ATS_AI_RATE_LIMIT_PER_HOUR", 40),
     max_ips=MAX_RATE_LIMIT_IPS,
 )
 _WORKER_SEM = asyncio.Semaphore(2)
@@ -442,7 +454,14 @@ async def serve_index():
 
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
-    return {"status": "ok", "mode": "standalone-ats", "llm_enabled": False}
+    return {
+        "status": "ok",
+        "mode": "standalone-ats",
+        "llm_enabled": False,
+        "freeai_enabled": is_freeai_enabled(),
+        "jd_title": "",
+        "headline_alignment": None,
+    }
 
 
 @app.post("/api/v1/check/full")
@@ -498,14 +517,6 @@ async def check_full(
         *tiers["important"]["missing"],
         *tiers["nice_to_have"]["missing"],
     ]
-    cv_preview = build_cv_preview(
-        clean_cv_text,
-        matched_skills=matched_skills,
-        missing_skills=missing_skills,
-        target_title=jd_data.title or title,
-        formatting_issues=list(report.formatting_issues),
-        pages_layout=pages_layout,
-    )
     cv_ast_payload: dict[str, Any] | None = None
     try:
         cv_ast_payload = extract_cv_ast(
@@ -515,6 +526,24 @@ async def check_full(
         )
     except Exception:
         cv_ast_payload = None
+    cv_headline = ""
+    if isinstance(cv_ast_payload, dict):
+        cv_headline = str(((cv_ast_payload.get("ast") or {}).get("header") or {}).get("headline") or "")
+    role_info = clean_target_role(jd_guard.text, cv_headline)
+    clean_jd_title = role_info["role"] or jd_data.title or title
+    headline_alignment = {
+        "aligned": bool(role_info["aligned"]),
+        "suggested_headline": role_info["suggested_headline"],
+        "source": role_info["source"],
+    }
+    cv_preview = build_cv_preview(
+        clean_cv_text,
+        matched_skills=matched_skills,
+        missing_skills=missing_skills,
+        target_title=clean_jd_title,
+        formatting_issues=list(report.formatting_issues),
+        pages_layout=pages_layout,
+    )
     bind_preview_metric_prompts(cv_preview, cv_ast_payload)
 
     return {
@@ -545,6 +574,9 @@ async def check_full(
         "cv_preview": cv_preview,
         "cv_ast": cv_ast_payload,
         "ats_profile": report.ats_id,
+        "jd_title": clean_jd_title,
+        "headline_alignment": headline_alignment,
+        "freeai_enabled": is_freeai_enabled(),
         "mode": "full",
     }
 
@@ -723,6 +755,9 @@ async def check_cv(
         "action_plan": action_plan,
         "cv_preview": cv_preview,
         "cv_ast": cv_ast_payload,
+        "jd_title": "",
+        "headline_alignment": None,
+        "freeai_enabled": is_freeai_enabled(),
         "mode": "cv",
     }
 
@@ -886,6 +921,92 @@ async def build_pdf(request: Request) -> Response:
             "X-ATS-Verification": verification_header,
             "Access-Control-Expose-Headers": "X-ATS-Verification, Content-Disposition",
         },
+    )
+
+
+def _check_ai_rate_limit(request: Request) -> JSONResponse | None:
+    allowed, retry_after = _AI_RATE_LIMITER.check(_client_ip(request))
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": True,
+                "code": "ERR_RATE_LIMITED",
+                "message": "AI studio rate limit exceeded. Please try again shortly.",
+            },
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    return None
+
+
+class StudioRoleRequest(BaseModel):
+    jd_text: str = ""
+    cv_headline: str = ""
+
+
+class StudioSkillGroupInput(BaseModel):
+    category: str = ""
+    items: list[str] = Field(default_factory=list)
+
+
+class StudioPlaceSkillsRequest(BaseModel):
+    skills: list[str] = Field(default_factory=list)
+    existing_groups: list[StudioSkillGroupInput] = Field(default_factory=list)
+
+
+class StudioXyzRequest(BaseModel):
+    source_bullet: str = ""
+    x: str = ""
+    y: str = ""
+    z: str = ""
+
+
+@app.post("/api/v1/studio/role")
+async def studio_role(request: Request, payload: StudioRoleRequest) -> JSONResponse:
+    limited = _check_ai_rate_limit(request)
+    if limited is not None:
+        return limited
+    result = await refine_target_role_with_freeai(payload.jd_text, payload.cv_headline)
+    return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/studio/skills/place")
+async def studio_place_skills(request: Request, payload: StudioPlaceSkillsRequest) -> JSONResponse:
+    limited = _check_ai_rate_limit(request)
+    if limited is not None:
+        return limited
+    groups = [g.model_dump(mode="python") for g in payload.existing_groups]
+    result = await place_skills_with_freeai(payload.skills, groups)
+    return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/v1/studio/xyz")
+async def studio_xyz(request: Request, payload: StudioXyzRequest) -> JSONResponse:
+    limited = _check_ai_rate_limit(request)
+    if limited is not None:
+        return limited
+    try:
+        result = await format_xyz_with_freeai(
+            payload.source_bullet, payload.x, payload.y, payload.z
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": True,
+                "code": "ERR_PLACEHOLDER_REJECTED",
+                "message": str(exc),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "bullet": result["bullet"],
+            "source": result["source"],
+            "verified": bool(result["verified"]),
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
 

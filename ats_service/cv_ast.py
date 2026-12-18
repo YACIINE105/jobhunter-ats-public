@@ -29,6 +29,8 @@ MAX_ROLES = 25
 MAX_PROJECTS = 20
 MAX_BULLETS_PER_ENTRY = 15
 MAX_SKILLS = 80
+MAX_SKILL_GROUPS = 15
+MAX_SKILL_GROUP_ITEMS = 40
 MAX_EDUCATION = 15
 MAX_CERTIFICATIONS = 30
 MAX_ADDITIONAL = 40
@@ -401,6 +403,16 @@ class UnclassifiedBlock(BaseModel):
     ] = "additional"
 
 
+class SkillGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: CleanStr = Field(min_length=1, max_length=60)
+    items: list[Annotated[CleanStr, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list,
+        max_length=MAX_SKILL_GROUP_ITEMS,
+    )
+
+
 class CVDocumentAST(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -411,6 +423,10 @@ class CVDocumentAST(BaseModel):
     skills: list[Annotated[CleanStr, Field(min_length=1, max_length=120)]] = Field(
         default_factory=list,
         max_length=MAX_SKILLS,
+    )
+    skill_groups: list[SkillGroup] = Field(
+        default_factory=list,
+        max_length=MAX_SKILL_GROUPS,
     )
     education: list[EducationEntry] = Field(default_factory=list, max_length=MAX_EDUCATION)
     certifications: list[Annotated[CleanStr, Field(min_length=1, max_length=MAX_MEDIUM_TEXT_CHARS)]] = Field(
@@ -463,6 +479,13 @@ class CVDocumentAST(BaseModel):
         for i, skill in enumerate(self.skills):
             if _has_placeholder(skill):
                 locations.append(f"skills[{i}]")
+
+        for i, group in enumerate(self.skill_groups):
+            if _has_placeholder(group.category):
+                locations.append(f"skill_groups[{i}].category")
+            for j, item in enumerate(group.items):
+                if _has_placeholder(item):
+                    locations.append(f"skill_groups[{i}].items[{j}]")
 
         for i, edu in enumerate(self.education):
             for field_name in ("degree", "institution", "location", "dates"):
@@ -767,6 +790,9 @@ def extract_cv_ast(
     projects: list[dict[str, Any]] = []
     skills: list[str] = []
     skills_seen: set[str] = set()
+    skill_groups: list[dict[str, Any]] = []
+    skill_groups_by_key: dict[str, dict[str, Any]] = {}
+    current_skill_group: dict[str, Any] | None = None
     education: list[dict[str, Any]] = []
     certifications: list[str] = []
     additional: list[str] = []
@@ -984,21 +1010,47 @@ def extract_cv_ast(
             continue
 
         if current_section == "skills":
-            last_target = None
             body = bullet_body or cleaned_line
-            # Strip optional leading category label like 'Languages:' while keeping tokens
+            raw_tokens: list[str] = []
+            target_group: dict[str, Any] | None = None
+
             if ":" in body:
-                _, after_colon = body.split(":", 1)
-                raw_tokens = _SKILL_SPLIT_RE.split(after_colon.strip()) if after_colon.strip() else [body]
-            else:
+                cat_part, after_colon = body.split(":", 1)
+                cat_clean = sanitize_string(cat_part).rstrip(":").strip()
+                is_url_colon = after_colon.startswith("//") or cat_clean.lower() in {"http", "https", "mailto"}
+                if cat_clean and len(cat_clean) <= 60 and not is_url_colon:
+                    cat_key = cat_clean.lower()
+                    if cat_key in skill_groups_by_key:
+                        target_group = skill_groups_by_key[cat_key]
+                    elif len(skill_groups) < MAX_SKILL_GROUPS:
+                        target_group = {"category": cat_clean, "items": []}
+                        skill_groups.append(target_group)
+                        skill_groups_by_key[cat_key] = target_group
+                    current_skill_group = target_group
+                    last_target = "skill_group" if target_group is not None else None
+                    raw_tokens = _SKILL_SPLIT_RE.split(after_colon.strip()) if after_colon.strip() else []
+                else:
+                    raw_tokens = _SKILL_SPLIT_RE.split(body)
+            elif last_target == "skill_group" and current_skill_group is not None:
+                # Wrapped continuation line belonging to the preceding skill category
+                target_group = current_skill_group
                 raw_tokens = _SKILL_SPLIT_RE.split(body)
+            else:
+                last_target = None
+                current_skill_group = None
+                raw_tokens = _SKILL_SPLIT_RE.split(body)
+
             overflow_tokens: list[str] = []
             for tok in raw_tokens:
-                t = tok.strip()
+                t = sanitize_string(tok)
                 if not t:
                     continue
                 if not _add_skill(t):
                     overflow_tokens.append(t)
+                elif target_group is not None and len(t) <= 120:
+                    group_items: list[str] = target_group["items"]
+                    if len(group_items) < MAX_SKILL_GROUP_ITEMS and t.lower() not in {it.lower() for it in group_items}:
+                        group_items.append(t)
             if overflow_tokens:
                 _add_unclassified(", ".join(overflow_tokens), "skills")
             continue
@@ -1092,6 +1144,7 @@ def extract_cv_ast(
         "experience": experience,
         "projects": projects,
         "skills": skills,
+        "skill_groups": [g for g in skill_groups if g["items"]],
         "education": education,
         "certifications": certifications,
         "additional": additional,
@@ -1168,8 +1221,16 @@ def ast_to_plain_text(ast: CVDocumentAST | dict[str, Any]) -> str:
                 if b_str:
                     lines.append(f"• {b_str}")
 
+    skill_groups = [g for g in (data.get("skill_groups") or []) if isinstance(g, dict) and g.get("category") and g.get("items")]
     skills = [str(s or "").strip() for s in (data.get("skills") or []) if str(s or "").strip()]
-    if skills:
+    if skill_groups:
+        lines.append("Skills")
+        for g in skill_groups:
+            cat = str(g.get("category") or "").strip()
+            items = [str(it or "").strip() for it in (g.get("items") or []) if str(it or "").strip()]
+            if cat and items:
+                lines.append(f"{cat}: {', '.join(items)}")
+    elif skills:
         lines.append("Skills")
         lines.append(", ".join(skills))
 
